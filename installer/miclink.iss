@@ -80,8 +80,12 @@ end;
 procedure InstallVirtualCables();
 var
   rc: Integer;
-  cfgDir, cfg: String;
+  cfgDir, cfg, defFile: String;
 begin
+  // 0) remember the Windows default devices: Windows makes every newly attached USB audio device the default
+  defFile := ExpandConstant('{tmp}\miclink-defaults.json');
+  Exec(ExpandConstant('{app}\miclink.exe'), 'default save "' + defFile + '"', '', SW_HIDE, ewWaitUntilTerminated, rc);
+
   // 1) restore point (USBip's own recommendation); harmless if System Protection is off
   WizardForm.StatusLabel.Caption := 'Creating a restore point...';
   Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -Command "try { Checkpoint-Computer -Description ''MicLink: before USBip driver'' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop } catch { }"', '', SW_HIDE, ewWaitUntilTerminated, rc);
@@ -118,7 +122,17 @@ begin
     Log('VirtualCables --install-service result ' + IntToStr(rc));
     MsgBox('The virtual cables service could not be set up automatically.' + #13#10 +
            'Open Start > Virtual Cables and use Options > Install as Windows service.', mbInformation, MB_OK);
+    Exit;
   end;
+
+  // 5) start the service now (it starts by itself at the next boot), then give the cables time to attach and
+  //    put the user's default devices back
+  WizardForm.StatusLabel.Caption := 'Starting the virtual cables...';
+  Exec('sc.exe', 'start VirtualCables', '', SW_HIDE, ewWaitUntilTerminated, rc);
+  Sleep(12000);
+  Exec(ExpandConstant('{app}\miclink.exe'), 'default restore "' + defFile + '"', '', SW_HIDE, ewWaitUntilTerminated, rc);
+  Sleep(6000);
+  Exec(ExpandConstant('{app}\miclink.exe'), 'default restore "' + defFile + '"', '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

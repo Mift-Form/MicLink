@@ -80,7 +80,17 @@ fn main() -> anyhow::Result<()> {
                 miclink_core::policy::set_default(&devices::id_of(&dev))?;
                 println!("default {} set to {}", flow.unwrap(), devices::name_of(&dev));
             }
-            _ => anyhow::bail!("use: default get | default set out|in <device>"),
+            "save" => {
+                let p = std::path::PathBuf::from(flow.ok_or_else(|| anyhow::anyhow!("path required"))?);
+                std::fs::write(&p, serde_json::to_string_pretty(&miclink_core::policy::save_defaults())?)?;
+                println!("saved defaults to {}", p.display());
+            }
+            "restore" => {
+                let p = flow.ok_or_else(|| anyhow::anyhow!("path required"))?;
+                let d: miclink_core::policy::Defaults = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+                println!("restored {} default(s)", miclink_core::policy::restore_defaults(&d)?);
+            }
+            _ => anyhow::bail!("use: default get | default set out|in <device> | default save <file> | default restore <file>"),
         },
         Cmd::Autostart { action } => match action.as_str() {
             "on" => {

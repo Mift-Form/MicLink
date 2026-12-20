@@ -56,3 +56,17 @@ pub fn set_default(endpoint: &str) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Snapshot of the default render/capture endpoints, so they can be restored after adding devices.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Defaults { pub render: Option<String>, pub capture: Option<String> }
+
+pub fn save_defaults() -> Defaults { Defaults { render: get_default(true), capture: get_default(false) } }
+
+/// Put the saved defaults back (only what changed). Returns how many were changed.
+pub fn restore_defaults(d: &Defaults) -> anyhow::Result<usize> {
+    let mut n = 0;
+    if let Some(id) = &d.render { if get_default(true).as_ref() != Some(id) { set_default(id)?; n += 1; } }
+    if let Some(id) = &d.capture { if get_default(false).as_ref() != Some(id) { set_default(id)?; n += 1; } }
+    Ok(n)
+}
