@@ -10,5 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.23"
 eframe = "0.38"
 miclink-core = { path = "../miclink-core" }
+vst3-host = "0.12"

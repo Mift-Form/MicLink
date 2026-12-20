@@ -1,0 +1,6 @@
+{"channels":[{"id":"sys","name":"System loopback","kind":"loopback","device":"System (Elgato Virtual Audio)",
+  "fx":[{"type":"vst3","path":"C:/Program Files/Common Files/VST3/Elgato/ElgatoEq.vst3"}]}],
+ "mixes":[{"id":"a","name":"A","device":"VG259QM"},
+          {"id":"self","name":"Self-feedback","device":"System (Elgato Virtual Audio)"}],
+ "routes":[{"channel":"sys","mix":"a","gain":1.0},{"channel":"sys","mix":"self","gain":1.0}],
+ "monitor":{"device":"Odyssey","mix":"a","volume":0.5}}

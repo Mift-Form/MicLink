@@ -5,10 +5,12 @@ edition.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 cpal = "0.18"
 rtrb = "0.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+vst3-host = "0.12.0"
 winreg = "0.56.0"
 
 [dev-dependencies]

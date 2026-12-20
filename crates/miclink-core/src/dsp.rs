@@ -4,6 +4,10 @@ use std::f32::consts::PI;
 
 pub trait Effect: Send {
     fn prepare(&mut self, sample_rate: f32);
+    /// Serialized plugin state (VST3 only).
+    fn save_state(&mut self) -> Option<Vec<u8>> { None }
+    /// Handle to the live plugin, to open its editor (VST3 only).
+    fn vst3_plugin(&self) -> Option<std::sync::Arc<std::sync::Mutex<vst3_host::Plugin>>> { None }
     /// `buf` is interleaved stereo (L,R,L,R...).
     fn process(&mut self, buf: &mut [f32]);
 }
@@ -20,7 +24,7 @@ pub fn build_effect(cfg: &FxCfg, sample_rate: f32) -> anyhow::Result<Box<dyn Eff
         FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
             Box::new(Compressor::new(*threshold_db, *ratio, *attack_ms, *release_ms, *makeup_db))
         }
-        FxCfg::Vst3 { path } => anyhow::bail!("VST3 hosting is not implemented yet (plugin: {path})"),
+        FxCfg::Vst3 { path, state } => return Ok(Box::new(crate::vst3::Vst3Fx::load(path, state.as_deref(), sample_rate)?)),
     };
     fx.prepare(sample_rate);
     Ok(fx)
@@ -210,6 +214,6 @@ mod tests {
 
     #[test]
     fn vst3_is_a_clear_error() {
-        assert!(build_effect(&FxCfg::Vst3 { path: "x.vst3".into() }, 48000.0).is_err());
+        assert!(build_effect(&FxCfg::Vst3 { path: "x.vst3".into(), state: None }, 48000.0).is_err());
     }
 }

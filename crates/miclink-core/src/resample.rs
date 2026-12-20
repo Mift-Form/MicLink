@@ -28,6 +28,13 @@ impl DriftReader {
         }
     }
 
+    /// Drop everything buffered and wait to re-prime (used when switching which mix is monitored).
+    pub fn flush(&mut self) {
+        while self.cons.pop().is_ok() {}
+        self.primed = false;
+        self.pos = 1.0;
+    }
+
     fn pop_frame(&mut self) -> Option<[f32; 2]> {
         if self.cons.slots() < 2 { return None; }
         Some([self.cons.pop().ok()?, self.cons.pop().ok()?])

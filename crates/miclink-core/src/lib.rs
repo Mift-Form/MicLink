@@ -5,6 +5,7 @@ pub mod devices;
 pub mod dsp;
 pub mod engine;
 pub mod resample;
+pub mod vst3;
 
 pub use config::Config;
 pub use engine::{Engine, EngineHandle};

@@ -12,10 +12,10 @@ pub struct DeviceInfo {
     pub out_cfg: Option<String>,
 }
 
-fn name_of(d: &cpal::Device) -> String {
+pub fn name_of(d: &cpal::Device) -> String {
     d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| "?".into())
 }
-fn id_of(d: &cpal::Device) -> String {
+pub fn id_of(d: &cpal::Device) -> String {
     d.id().map(|x| x.to_string()).unwrap_or_default()
 }
 

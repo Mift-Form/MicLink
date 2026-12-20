@@ -15,7 +15,9 @@ Virtual audio mixer for Windows, written in Rust. Model: **input channels × out
 | Built-in FX: EQ (peak/shelf/HP/LP), gate, compressor, gain | done, unit-tested |
 | Standalone GUI (`miclink-app`): matrix mixer wired to the engine, live meters, FX editor | done (preview look) |
 | Config file + start with Windows (`HKCU\...\Run`) | done |
-| VST3 hosting | next (config type `vst3` reserved) |
+| VST3 hosting (via `vst3-host`): load, process, save/restore state, native editor window, live add/remove (no restart) | done; tested with the Elgato EQ, editor window not yet verified |
+| Monitor ("Listening to <mix> on <device>") | done |
+| Feedback guard (loopback of a device never feeds a mix playing on it) | done |
 | VST2, per-app routing, own virtual-audio driver, Wave:3 HID (hardware knob/mute) | later |
 
 Channels like "Music/Game/Browser" need *virtual devices*; those can't be created from user mode.

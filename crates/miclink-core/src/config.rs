@@ -91,7 +91,8 @@ pub enum FxCfg {
         #[serde(default)]
         makeup_db: f32,
     },
-    Vst3 { path: String },
+    /// VST3 plugin (path to the .vst3 bundle). `state` = base64 plugin state, filled when saving.
+    Vst3 { path: String, #[serde(default)] state: Option<String> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +105,8 @@ pub struct Config {
     pub mixes: Vec<MixCfg>,
     #[serde(default)]
     pub routes: Vec<RouteCfg>,
+    #[serde(default)]
+    pub monitor: Option<MonitorCfg>,
 }
 
 fn one() -> f32 { 1.0 }
@@ -149,6 +152,7 @@ impl Config {
     pub fn wave3_default() -> Self {
         Config {
             autostart: false,
+            monitor: None,
             channels: vec![ChannelCfg {
                 id: "mic".into(),
                 name: "Wave:3 Mic".into(),
@@ -189,4 +193,18 @@ mod tests {
         c.routes[0].mix = "nope".into();
         assert!(c.validate().is_err());
     }
+}
+
+/// "Listening to <mix> on <device>": a dedicated headphone/monitor output that can follow any mix.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MonitorCfg {
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Mix id being listened to (`None` = silence).
+    #[serde(default)]
+    pub mix: Option<String>,
+    #[serde(default = "one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
 }
