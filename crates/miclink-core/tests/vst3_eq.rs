@@ -20,6 +20,7 @@ fn run(set: Option<f64>) -> f32 {
 }
 #[test]
 fn param_changes_audio() {
+    if !std::path::Path::new(r"C:Program FilesCommon FilesVST3lgatolgatoEq.vst3").exists() { eprintln!("skip: Elgato EQ not installed"); return; }
     let base = run(None); let lo = run(Some(0.0)); let hi = run(Some(1.0));
     println!("rms default {base:.5}  gain=0.0 {lo:.5}  gain=1.0 {hi:.5}");
     assert!((hi - lo).abs() > 0.005 * base, "parameters do not reach the DSP");
