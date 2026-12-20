@@ -13,6 +13,7 @@ Virtual audio mixer for Windows, written in Rust. Model: **input channels × out
 | Capture and loopback sources | done |
 | Mixed device clocks (drift-compensating resampler) | done |
 | Built-in FX: EQ (peak/shelf/HP/LP), gate, compressor, gain | done, unit-tested |
+| Standalone GUI (`miclink-app`): matrix mixer wired to the engine, live meters, FX editor | done (preview look) |
 | Config file + start with Windows (`HKCU\...\Run`) | done |
 | VST3 hosting | next (config type `vst3` reserved) |
 | VST2, per-app routing, own virtual-audio driver, Wave:3 HID (hardware knob/mute) | later |

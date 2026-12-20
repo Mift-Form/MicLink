@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/miclink-core", "crates/miclink-cli"]
+members = ["crates/miclink-core", "crates/miclink-cli", "crates/miclink-app"]
 
 [workspace.package]
 version = "0.1.0"
