@@ -1,0 +1,66 @@
+name: Release
+
+# Press "Run workflow" in the Actions tab (leave version empty to bump the patch number automatically),
+# or push a tag like v0.3.0. The app updates itself from the published release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 0.3.0 (empty = last release + 0.0.1)"
+        required: false
+        default: ""
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+
+      - name: Work out the version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v -and "${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
+          if (-not $v) {
+            $last = (gh release list --limit 1 --json tagName --jq '.[0].tagName' 2>$null)
+            if ($last) { $p = $last.TrimStart("v").Split("."); $v = "$($p[0]).$($p[1]).$([int]$p[2] + 1)" } else { $v = (Select-String Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value }
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "version $v"
+        env: { GH_TOKEN: "${{ github.token }}" }
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build installer + portable zip
+        shell: pwsh
+        run: ./installer/build.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          cd installer/output
+          Get-ChildItem MicLink-* | % { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Out-File SHA256SUMS.txt -Encoding ascii
+          Get-Content SHA256SUMS.txt
+
+      - name: Publish release
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "v$v" installer/output/MicLink-Setup-$v.exe installer/output/MicLink-portable-$v-x64.zip installer/output/SHA256SUMS.txt `
+            --title "MicLink $v" --generate-notes
+        env: { GH_TOKEN: "${{ github.token }}" }

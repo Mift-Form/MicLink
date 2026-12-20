@@ -107,9 +107,13 @@ pub struct Config {
     pub routes: Vec<RouteCfg>,
     #[serde(default)]
     pub monitor: Option<MonitorCfg>,
+    /// Check GitHub releases and update MicLink by itself.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
 }
 
 fn one() -> f32 { 1.0 }
+fn yes() -> bool { true }
 fn default_q() -> f32 { 0.707 }
 fn d_attack() -> f32 { 10.0 }
 fn d_release() -> f32 { 120.0 }
@@ -153,6 +157,7 @@ impl Config {
         Config {
             autostart: false,
             monitor: None,
+            auto_update: true,
             channels: vec![ChannelCfg {
                 id: "mic".into(),
                 name: "Wave:3 Mic".into(),

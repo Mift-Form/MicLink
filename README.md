@@ -48,3 +48,9 @@ It bundles MicLink plus, as an optional task, the virtual cables:
 Both packages are pinned by version and SHA-256 in `build.ps1`; their licenses are installed under `licenses\`.
 Each cable shows up as a normal playback + recording device: use the recording side as a MicLink input
 and the playback side as a MicLink output.
+
+## Updates
+
+MicLink checks the public GitHub releases at start and every 6 hours, downloads the portable zip, verifies its
+SHA-256 against the digest GitHub publishes for the release asset, swaps its own files and restarts. No admin
+rights and no button. To publish an update: GitHub > Actions > **Release** > *Run workflow* (or push a `v*` tag).

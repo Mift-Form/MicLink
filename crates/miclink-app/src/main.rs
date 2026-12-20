@@ -8,6 +8,7 @@ use miclink_core::vst3::{self, PluginEntry};
 use miclink_core::{autostart, devices, Engine, EngineHandle};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
 use vst3_host::PluginWindow;
 
 const BG: Color32 = Color32::from_rgb(32, 32, 32);
@@ -37,6 +38,9 @@ struct App {
     editors: Vec<PluginWindow>,
     autostart: bool,
     fx_open: Option<Target>,
+    /// (status text, version installed and waiting for restart)
+    upd: Arc<Mutex<(String, Option<String>)>>,
+    upd_check: mpsc::Sender<()>,
 }
 
 fn ensure_matrix(cfg: &mut Config) {
@@ -68,7 +72,11 @@ impl App {
         let devs = devices::list().unwrap_or_default();
         let in_names = devs.iter().filter(|d| d.input && !d.output).map(|d| d.name.clone()).collect();
         let out_names = devs.iter().filter(|d| d.output).map(|d| d.name.clone()).collect();
-        let mut app = App { cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0, in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None };
+        miclink_core::update::cleanup();
+        let upd = Arc::new(Mutex::new((String::new(), None)));
+        let (upd_check, rx) = mpsc::channel::<()>();
+        spawn_updater(upd.clone(), rx, cfg.auto_update, cc.egui_ctx.clone());
+        let mut app = App { cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0, in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None, upd, upd_check };
         app.restart_engine();
         app
     }
@@ -192,6 +200,7 @@ impl eframe::App for App {
                 ui.add_space(12.0);
                 if self.engine.is_some() { ui.colored_label(Color32::from_rgb(70, 200, 100), "● running"); } else { ui.colored_label(Color32::from_rgb(230, 70, 70), "● stopped"); }
                 if self.xruns > 0 { ui.label(RichText::new(format!("glitches: {}", self.xruns)).small().weak()); }
+                { let st = self.upd.lock().unwrap().0.clone(); ui.label(RichText::new(format!("v{} · {}", miclink_core::update::VERSION, if st.is_empty() { "…".into() } else { st })).small().weak()); if ui.small_button("check updates").clicked() { let _ = self.upd_check.send(()); } }
                 ui.add_space(16.0);
                 if let Some(mon) = self.cfg.monitor.as_mut() {
                     ui.label("Listening to");
@@ -393,6 +402,15 @@ impl eframe::App for App {
         if live_changed { self.save = true; }
         if structural || self.restart { self.restart_engine(); }
         else if self.save && !ctx.input(|i| i.pointer.any_down()) { self.save_config(); }
+
+        // an update was installed: relaunch the new build
+        let installed = self.upd.lock().unwrap().1.take();
+        if installed.is_some() {
+            self.save_config();
+            if let Some(h) = self.engine.take() { h.stop(); }
+            if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).spawn(); }
+            std::process::exit(0);
+        }
     }
 }
 
@@ -402,4 +420,28 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("MicLink", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Checks GitHub releases at start and every 6 hours (or on demand) and installs updates by itself.
+fn spawn_updater(state: Arc<Mutex<(String, Option<String>)>>, rx: mpsc::Receiver<()>, auto: bool, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let mut first = true;
+        loop {
+            let manual = !first && rx.recv_timeout(std::time::Duration::from_secs(6 * 3600)).is_ok();
+            if first && !auto { first = false; continue; }
+            first = false;
+            if !auto && !manual { continue; }
+            state.lock().unwrap().0 = "checking for updates…".into();
+            ctx.request_repaint();
+            let r = miclink_core::update::update_now();
+            let mut s = state.lock().unwrap();
+            match r {
+                Ok(Some(v)) => { s.0 = format!("updated to v{v}, restarting…"); s.1 = Some(v); }
+                Ok(None) => s.0 = "up to date".into(),
+                Err(e) => s.0 = format!("update check failed: {e}"),
+            }
+            drop(s);
+            ctx.request_repaint();
+        }
+    });
 }

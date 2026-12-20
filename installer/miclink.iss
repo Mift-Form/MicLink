@@ -1,6 +1,8 @@
 ; MicLink installer (Inno Setup 6). Build with installer\build.ps1.
 #define AppName "MicLink"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #define AppVersion "0.2.0"
+#endif
 #define Root ".."
 #define Vendor "vendor"
 #define UsbipExe "USBip-0.9.8.1-x64.exe"
@@ -11,7 +13,7 @@ AppId={{6F1D0B6C-7A55-4E0B-9C0E-4D494C494E4B}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=Mift-Form
-DefaultDirName={autopf}\MicLink
+DefaultDirName={localappdata}\Programs\MicLink
 DefaultGroupName=MicLink
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible

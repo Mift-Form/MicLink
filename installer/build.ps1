@@ -1,5 +1,7 @@
 # Builds MicLink-Setup-<version>.exe. Needs: Rust, Inno Setup 6 (winget install JRSoftware.InnoSetup).
+param([string]$Version = "")
 $ErrorActionPreference = "Stop"
+if ($Version) { $env:MICLINK_VERSION = $Version }
 $here = $PSScriptRoot; $root = Split-Path $here
 $vendor = Join-Path $here "vendor"; New-Item -ItemType Directory -Force $vendor | Out-Null
 
@@ -22,5 +24,13 @@ Push-Location $root; cargo build --release -p miclink-app -p miclink-cli; if ($L
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe","${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe","$env:ProgramFiles\Inno Setup 6\ISCC.exe") | ? { Test-Path $_ } | select -First 1
 if (-not $iscc) { throw "Inno Setup 6 not found" }
-& $iscc (Join-Path $here "miclink.iss"); if ($LASTEXITCODE) { throw "ISCC failed" }
+$isccArgs = @(); if ($Version) { $isccArgs += "/DAppVersion=$Version" }
+& $iscc @isccArgs (Join-Path $here "miclink.iss"); if ($LASTEXITCODE) { throw "ISCC failed" }
 Get-Item (Join-Path $here "output\MicLink-Setup-*.exe") | select Name, @{n="MB";e={[math]::Round($_.Length/1MB,1)}}
+
+# portable zip used by the in-app updater (no admin needed to apply it)
+$ver = if ($Version) { $Version } else { (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value }
+$zip = Join-Path $here "output\MicLink-portable-$ver-x64.zip"
+Remove-Item $zip -ErrorAction SilentlyContinue
+Compress-Archive -Path (Join-Path $root "target\release\miclink-app.exe"), (Join-Path $root "target\release\miclink.exe") -DestinationPath $zip
+Get-Item $zip | select Name, @{n="MB";e={[math]::Round($_.Length/1MB,1)}}

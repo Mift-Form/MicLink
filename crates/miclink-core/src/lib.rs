@@ -6,6 +6,7 @@ pub mod dsp;
 pub mod engine;
 pub mod policy;
 pub mod resample;
+pub mod update;
 pub mod vst3;
 
 pub use config::Config;
