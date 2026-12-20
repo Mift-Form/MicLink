@@ -35,3 +35,16 @@ miclink -c examples\loopback-two-mixes.json run --seconds 10
 ```
 
 Config: see `examples/`. Device = case-insensitive name substring (or exact id); omit for the system default.
+
+## Installer (with virtual audio cables)
+
+`installer\build.ps1` builds `installer\output\MicLink-Setup-<version>.exe` (needs Rust and Inno Setup 6).
+It bundles MicLink plus, as an optional task, the virtual cables:
+
+- [USBip (usbip-win2)](https://github.com/vadimgrn/usbip-win2), BSD-2-Clause, Microsoft-signed driver, installed silently
+- [Virtual Cables](https://github.com/Tom56785/virtual-cables), MIT, set up as a Windows service with six cables:
+  MicLink Music / Game / Browser / Voice Chat / Stream Mix / Record Mix
+
+Both packages are pinned by version and SHA-256 in `build.ps1`; their licenses are installed under `licenses\`.
+Each cable shows up as a normal playback + recording device: use the recording side as a MicLink input
+and the playback side as a MicLink output.
