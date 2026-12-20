@@ -4,6 +4,7 @@ pub mod config;
 pub mod devices;
 pub mod dsp;
 pub mod engine;
+pub mod policy;
 pub mod resample;
 pub mod vst3;
 

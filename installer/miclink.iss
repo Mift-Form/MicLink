@@ -111,7 +111,7 @@ begin
 
   // 4) run the cables as a Windows service (starts with Windows, no admin prompt later)
   WizardForm.StatusLabel.Caption := 'Creating the virtual cables...';
-  if not Exec(ExpandConstant('{app}\VirtualCables\VirtualCables.exe'), '--install-service', '', SW_HIDE, ewWaitUntilTerminated, rc) or (rc <> 0) then
+  if not Exec(ExpandConstant('{app}\VirtualCables\VirtualCables.exe'), '--install-service "' + cfg + '"', '', SW_HIDE, ewWaitUntilTerminated, rc) or (rc <> 0) then
   begin
     Log('VirtualCables --install-service result ' + IntToStr(rc));
     MsgBox('The virtual cables service could not be set up automatically.' + #13#10 +

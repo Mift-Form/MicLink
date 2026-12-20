@@ -28,6 +28,8 @@ enum Cmd {
     },
     /// Start with Windows: on | off | status
     Autostart { action: String },
+    /// Show or change the Windows default devices: `default get` | `default set out|in "<full device name>"`
+    Default { action: String, flow: Option<String>, device: Option<String> },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -63,6 +65,23 @@ fn main() -> anyhow::Result<()> {
             }
             h.stop();
         }
+        Cmd::Default { action, flow, device } => match action.as_str() {
+            "get" => {
+                for (label, render) in [("out", true), ("in", false)] {
+                    let id = miclink_core::policy::get_default(render);
+                    let name = devices::list()?.into_iter().find(|d| Some(&d.id) == id.as_ref()).map(|d| d.name).unwrap_or_default();
+                    println!("default {label}: {name}");
+                }
+            }
+            "set" => {
+                let render = flow.as_deref() == Some("out");
+                anyhow::ensure!(render || flow.as_deref() == Some("in"), "flow must be out or in");
+                let dev = devices::find(Some(device.as_deref().ok_or_else(|| anyhow::anyhow!("device name required"))?), render)?;
+                miclink_core::policy::set_default(&devices::id_of(&dev))?;
+                println!("default {} set to {}", flow.unwrap(), devices::name_of(&dev));
+            }
+            _ => anyhow::bail!("use: default get | default set out|in <device>"),
+        },
         Cmd::Autostart { action } => match action.as_str() {
             "on" => {
                 let exe = std::env::current_exe()?;
