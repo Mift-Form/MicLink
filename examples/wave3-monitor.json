@@ -1,0 +1,32 @@
+{
+  "autostart": false,
+  "channels": [
+    {
+      "id": "mic",
+      "name": "Wave:3 Mic",
+      "kind": "capture",
+      "device": "Mic In (Elgato Wave:3)",
+      "volume": 1.0,
+      "muted": false,
+      "fx": []
+    }
+  ],
+  "mixes": [
+    {
+      "id": "monitor",
+      "name": "Headphones",
+      "device": "Headphones (Elgato Wave:3)",
+      "volume": 1.0,
+      "muted": false,
+      "fx": []
+    }
+  ],
+  "routes": [
+    {
+      "channel": "mic",
+      "mix": "monitor",
+      "gain": 1.0,
+      "muted": false
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{"channels":[{"id":"sys","name":"System loopback","kind":"loopback","device":"System (Elgato Virtual Audio)",
+ "fx":[{"type":"eq","bands":[{"kind":"low_shelf","freq":200,"gain_db":6}]}]}],
+ "mixes":[{"id":"a","name":"A","device":"VG259QM","volume":1.0},{"id":"b","name":"B","device":"Odyssey","volume":0.5}],
+ "routes":[{"channel":"sys","mix":"a","gain":1.0},{"channel":"sys","mix":"b","gain":0.25}]}

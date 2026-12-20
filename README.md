@@ -1,0 +1,34 @@
+# MicLink
+
+Virtual audio mixer for Windows, written in Rust. Model: **input channels × output mixes**, a crosspoint
+(gain + mute) at every intersection, effect chains on every channel and every mix. Built primarily for the
+**Elgato Wave:3**, but works with any WASAPI device.
+
+## Status (engine phase)
+
+| Feature | State |
+|---|---|
+| Device enumeration (WASAPI) | done |
+| N channels × M mixes, per-crosspoint gain/mute, channel & mix faders | done, live-controllable |
+| Capture and loopback sources | done |
+| Mixed device clocks (drift-compensating resampler) | done |
+| Built-in FX: EQ (peak/shelf/HP/LP), gate, compressor, gain | done, unit-tested |
+| Config file + start with Windows (`HKCU\...\Run`) | done |
+| VST3 hosting | next (config type `vst3` reserved) |
+| VST2, per-app routing, own virtual-audio driver, Wave:3 HID (hardware knob/mute) | later |
+
+Channels like "Music/Game/Browser" need *virtual devices*; those can't be created from user mode.
+Until MicLink ships its own driver, use any virtual cable as a capture source.
+
+## Use
+
+```
+cargo build --release
+miclink devices                       # list devices
+miclink init                          # write %APPDATA%\MicLink\config.json (Wave:3 mic -> headphones)
+miclink run                           # start engine, live peak meters
+miclink autostart on|off|status
+miclink -c examples\loopback-two-mixes.json run --seconds 10
+```
+
+Config: see `examples/`. Device = case-insensitive name substring (or exact id); omit for the system default.

@@ -1,0 +1,10 @@
+//! MicLink core: virtual-mixer audio engine (input channels x output mixes).
+pub mod autostart;
+pub mod config;
+pub mod devices;
+pub mod dsp;
+pub mod engine;
+pub mod resample;
+
+pub use config::Config;
+pub use engine::{Engine, EngineHandle};

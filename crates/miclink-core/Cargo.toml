@@ -1,0 +1,15 @@
+[package]
+name = "miclink-core"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+cpal = "0.18"
+rtrb = "0.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+winreg = "0.56.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

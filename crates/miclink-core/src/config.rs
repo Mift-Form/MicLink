@@ -1,0 +1,192 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Where a channel gets its audio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// A capture endpoint (microphone, line in, virtual cable output).
+    #[default]
+    Capture,
+    /// WASAPI loopback of a render endpoint (captures everything played on it).
+    Loopback,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelCfg {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: SourceKind,
+    /// Case-insensitive device name substring (or exact device id). `None` = system default.
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default = "one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub fx: Vec<FxCfg>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MixCfg {
+    pub id: String,
+    pub name: String,
+    /// Output device name substring / id. `None` = system default output.
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default = "one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub fx: Vec<FxCfg>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RouteCfg {
+    pub channel: String,
+    pub mix: String,
+    #[serde(default = "one")]
+    pub gain: f32,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandKind {
+    Peak,
+    LowShelf,
+    HighShelf,
+    HighPass,
+    LowPass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BandCfg {
+    pub kind: BandKind,
+    pub freq: f32,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default = "default_q")]
+    pub q: f32,
+}
+
+/// An effect in a chain. `Vst3` is reserved: plugin hosting is the next phase.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FxCfg {
+    Gain { db: f32 },
+    Eq { bands: Vec<BandCfg> },
+    Gate { threshold_db: f32, #[serde(default = "d_gate_release")] release_ms: f32 },
+    Compressor {
+        threshold_db: f32,
+        ratio: f32,
+        #[serde(default = "d_attack")]
+        attack_ms: f32,
+        #[serde(default = "d_release")]
+        release_ms: f32,
+        #[serde(default)]
+        makeup_db: f32,
+    },
+    Vst3 { path: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default)]
+    pub channels: Vec<ChannelCfg>,
+    #[serde(default)]
+    pub mixes: Vec<MixCfg>,
+    #[serde(default)]
+    pub routes: Vec<RouteCfg>,
+}
+
+fn one() -> f32 { 1.0 }
+fn default_q() -> f32 { 0.707 }
+fn d_attack() -> f32 { 10.0 }
+fn d_release() -> f32 { 120.0 }
+fn d_gate_release() -> f32 { 150.0 }
+
+impl Config {
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        base.join("MicLink").join("config.json")
+    }
+
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let cfg: Config = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }
+        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for c in &self.channels {
+            anyhow::ensure!(seen.insert(format!("c:{}", c.id)), "duplicate channel id '{}'", c.id);
+        }
+        for m in &self.mixes {
+            anyhow::ensure!(seen.insert(format!("m:{}", m.id)), "duplicate mix id '{}'", m.id);
+        }
+        for r in &self.routes {
+            anyhow::ensure!(self.channels.iter().any(|c| c.id == r.channel), "route references unknown channel '{}'", r.channel);
+            anyhow::ensure!(self.mixes.iter().any(|m| m.id == r.mix), "route references unknown mix '{}'", r.mix);
+        }
+        Ok(())
+    }
+
+    /// Starter config for the Elgato Wave:3: mic -> headphones monitoring.
+    pub fn wave3_default() -> Self {
+        Config {
+            autostart: false,
+            channels: vec![ChannelCfg {
+                id: "mic".into(),
+                name: "Wave:3 Mic".into(),
+                kind: SourceKind::Capture,
+                device: Some("Mic In (Elgato Wave:3)".into()),
+                volume: 1.0,
+                muted: false,
+                fx: vec![],
+            }],
+            mixes: vec![MixCfg {
+                id: "monitor".into(),
+                name: "Headphones".into(),
+                device: Some("Headphones (Elgato Wave:3)".into()),
+                volume: 1.0,
+                muted: false,
+                fx: vec![],
+            }],
+            routes: vec![RouteCfg { channel: "mic".into(), mix: "monitor".into(), gain: 1.0, muted: false }],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn roundtrip_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.json");
+        let c = Config::wave3_default();
+        c.save(&p).unwrap();
+        let l = Config::load(&p).unwrap();
+        assert_eq!(l.routes.len(), 1);
+    }
+    #[test]
+    fn rejects_bad_route() {
+        let mut c = Config::wave3_default();
+        c.routes[0].mix = "nope".into();
+        assert!(c.validate().is_err());
+    }
+}
