@@ -149,7 +149,8 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     u := ExpandConstant('{commonpf64}\USBip\unins000.exe');
-    if FileExists(u) then
+    // a silent uninstall (e.g. before reinstalling) must keep the shared driver
+    if FileExists(u) and (not UninstallSilent) then
       if MsgBox('Also remove the USBip driver that MicLink installed for the virtual cables?' + #13#10 +
                 '(Keep it if you use USBip for anything else.)', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         Exec(u, '/VERYSILENT /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, rc);
