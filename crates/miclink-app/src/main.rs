@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! MicLink standalone: mixer matrix (inputs on the left x outputs on top) wired to the real engine.
+mod theme;
+
 use base64::Engine as _;
-use eframe::egui::{self, Color32, RichText, Vec2};
+use eframe::egui::{self, RichText, Vec2};
 use miclink_core::config::{BandCfg, BandKind, ChannelCfg, Config, FxCfg, MixCfg, MonitorCfg, RouteCfg, SourceKind};
 use miclink_core::engine::StripKind;
 use miclink_core::vst3::{self, PluginEntry};
@@ -9,15 +11,13 @@ use miclink_core::{autostart, devices, Engine, EngineHandle};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
+use theme::{caption, card, db_text, icon_button, meter, p, Icon};
 use vst3_host::PluginWindow;
 
-const BG: Color32 = Color32::from_rgb(32, 32, 32);
-const CELL: Color32 = Color32::from_rgb(45, 45, 45);
-const CELL_MUTED: Color32 = Color32::from_rgb(74, 34, 34);
-const CELL_BLOCKED: Color32 = Color32::from_rgb(38, 38, 38);
-const ACCENT: Color32 = Color32::from_rgb(120, 170, 255);
-const COL_W: f32 = 210.0;
-const ROW_H: f32 = 56.0;
+const COL_W: f32 = 232.0;
+const GAP: f32 = 8.0;
+/// Inner height of an input card (name row + fader + meter + device), so crosspoints line up with it.
+const CELL_H: f32 = 112.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Target { Channel(usize), Mix(usize) }
@@ -60,11 +60,7 @@ fn kind_of(t: Target) -> StripKind { match t { Target::Channel(_) => StripKind::
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = BG;
-        v.widgets.inactive.bg_fill = Color32::from_rgb(70, 70, 70);
-        v.selection.bg_fill = ACCENT;
-        cc.egui_ctx.set_visuals(v);
+        theme::setup(&cc.egui_ctx);
         let path = Config::default_path();
         let mut cfg = Config::load(&path).unwrap_or_else(|_| Config::wave3_default());
         if cfg.monitor.is_none() { cfg.monitor = Some(MonitorCfg { device: Some("Headphones (Elgato Wave:3)".into()), mix: None, volume: 1.0, muted: false }); }
@@ -75,7 +71,7 @@ impl App {
         miclink_core::update::cleanup();
         let upd = Arc::new(Mutex::new((String::new(), None)));
         let (upd_check, rx) = mpsc::channel::<()>();
-        spawn_updater(upd.clone(), rx, cfg.auto_update, cc.egui_ctx.clone());
+        spawn_updater(upd.clone(), rx, cfg.auto_update && std::env::var_os("MICLINK_NO_UPDATE").is_none(), cc.egui_ctx.clone());
         let mut app = App { cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0, in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None, upd, upd_check };
         app.restart_engine();
         app
@@ -135,21 +131,11 @@ impl App {
     }
 }
 
-fn meter(ui: &mut egui::Ui, db: f32, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, Color32::from_rgb(25, 25, 25));
-    let f = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let col = if db > -3.0 { Color32::from_rgb(230, 70, 70) } else if db > -12.0 { Color32::from_rgb(230, 200, 60) } else { Color32::from_rgb(70, 200, 100) };
-    let mut r = rect;
-    r.set_width(rect.width() * f);
-    ui.painter().rect_filled(r, 3.0, col);
-}
-
 /// Output device picker. `None` = system default.
 fn out_combo(ui: &mut egui::Ui, id: String, cur: &mut Option<String>, names: &[String], width: f32) -> bool {
     let before = cur.clone();
     let label = cur.clone().unwrap_or_else(|| "System default".into());
-    egui::ComboBox::from_id_salt(id).width(width).selected_text(RichText::new(label).small()).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(width).selected_text(RichText::new(label).size(12.0)).show_ui(ui, |ui| {
         ui.selectable_value(cur, None, "System default");
         for n in names { ui.selectable_value(cur, Some(n.clone()), n); }
     });
@@ -157,18 +143,33 @@ fn out_combo(ui: &mut egui::Ui, id: String, cur: &mut Option<String>, names: &[S
 }
 
 /// One list for all inputs: microphones/line-ins first, then playback devices (captured as loopback).
-fn in_combo(ui: &mut egui::Ui, id: String, kind: &mut SourceKind, dev: &mut Option<String>, ins: &[String], outs: &[String]) -> bool {
+fn in_combo(ui: &mut egui::Ui, id: String, kind: &mut SourceKind, dev: &mut Option<String>, ins: &[String], outs: &[String], width: f32) -> bool {
     let (bk, bd) = (*kind, dev.clone());
-    let label = match (&*kind, &*dev) { (SourceKind::Capture, None) => "Default microphone".to_string(), (SourceKind::Capture, Some(d)) => d.clone(), (SourceKind::Loopback, None) => "Default playback".into(), (SourceKind::Loopback, Some(d)) => format!("🔊 {d}") };
-    egui::ComboBox::from_id_salt(id).width(COL_W - 24.0).selected_text(RichText::new(label).small()).show_ui(ui, |ui| {
-        ui.label(RichText::new("Inputs").small().weak());
+    let label = match (&*kind, &*dev) { (SourceKind::Capture, None) => "Default microphone".to_string(), (SourceKind::Capture, Some(d)) => d.clone(), (SourceKind::Loopback, None) => "Default playback".into(), (SourceKind::Loopback, Some(d)) => format!("Playback: {d}") };
+    egui::ComboBox::from_id_salt(id).width(width).selected_text(RichText::new(label).size(12.0)).show_ui(ui, |ui| {
+        caption(ui, "Inputs");
         if ui.selectable_label(*kind == SourceKind::Capture && dev.is_none(), "Default microphone").clicked() { *kind = SourceKind::Capture; *dev = None; }
         for n in ins { if ui.selectable_label(*kind == SourceKind::Capture && dev.as_deref() == Some(n), n).clicked() { *kind = SourceKind::Capture; *dev = Some(n.clone()); } }
         ui.separator();
-        ui.label(RichText::new("Playback devices (what plays on them)").small().weak());
-        for n in outs { if ui.selectable_label(*kind == SourceKind::Loopback && dev.as_deref() == Some(n), format!("🔊 {n}")).clicked() { *kind = SourceKind::Loopback; *dev = Some(n.clone()); } }
+        caption(ui, "Playback devices (what plays on them)");
+        for n in outs { if ui.selectable_label(*kind == SourceKind::Loopback && dev.as_deref() == Some(n), n).clicked() { *kind = SourceKind::Loopback; *dev = Some(n.clone()); } }
     });
     *kind != bk || *dev != bd
+}
+
+/// Mute button + fader + readout. Returns (mute toggled, volume changed).
+fn fader_row(ui: &mut egui::Ui, muted: &mut bool, vol: &mut f32, rail: f32) -> (bool, bool) {
+    let c = p(ui);
+    let mut toggled = false;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let (icon, tint) = if *muted { (Icon::SpeakerOff, Some(c.muted)) } else { (Icon::Speaker, None) };
+        if icon_button(ui, icon, tint, if *muted { "Unmute" } else { "Mute" }).clicked() { *muted = !*muted; toggled = true; }
+        ui.spacing_mut().slider_width = rail;
+        changed = ui.add(egui::Slider::new(vol, 0.0..=1.5).show_value(false)).changed();
+        ui.add_sized([58.0, 20.0], egui::Label::new(RichText::new(db_text(*vol)).size(12.0).color(c.muted)));
+    });
+    (toggled, changed)
 }
 
 fn drag(ui: &mut egui::Ui, label: &str, v: &mut f32, r: std::ops::RangeInclusive<f32>) -> bool {
@@ -189,35 +190,22 @@ impl eframe::App for App {
             self.save_config();
         }
 
+        let c = p(ui);
         let mut structural = false;
         let mut live_changed = false;
         let mut open_editor: Option<(Target, usize)> = None;
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            // ---- top bar: engine status, "listening to", options
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(c.bg).inner_margin(16.0)).show(ui, |ui| {
+            // ---- title bar
             ui.horizontal(|ui| {
-                ui.heading("Mixer");
-                ui.add_space(12.0);
-                if self.engine.is_some() { ui.colored_label(Color32::from_rgb(70, 200, 100), "● running"); } else { ui.colored_label(Color32::from_rgb(230, 70, 70), "● stopped"); }
-                if self.xruns > 0 { ui.label(RichText::new(format!("glitches: {}", self.xruns)).small().weak()); }
-                { let st = self.upd.lock().unwrap().0.clone(); ui.label(RichText::new(format!("v{} · {}", miclink_core::update::VERSION, if st.is_empty() { "…".into() } else { st })).small().weak()); if ui.small_button("check updates").clicked() { let _ = self.upd_check.send(()); } }
-                ui.add_space(16.0);
-                if let Some(mon) = self.cfg.monitor.as_mut() {
-                    ui.label("Listening to");
-                    let cur = mon.mix.as_ref().and_then(|id| self.cfg.mixes.iter().find(|m| &m.id == id)).map(|m| m.name.clone()).unwrap_or_else(|| "No mix selected".into());
-                    egui::ComboBox::from_id_salt("monmix").selected_text(cur).show_ui(ui, |ui| {
-                        let mut sel = mon.mix.clone();
-                        ui.selectable_value(&mut sel, None, "No mix selected");
-                        for m in &self.cfg.mixes { ui.selectable_value(&mut sel, Some(m.id.clone()), &m.name); }
-                        if sel != mon.mix { mon.mix = sel; live_changed = true; if let Some(h) = &self.engine { let _ = h.set_monitor_mix(mon.mix.as_deref()); } }
-                    });
-                    ui.label("on");
-                    if out_combo(ui, "mondev".into(), &mut mon.device, &self.out_names, 190.0) { structural = true; }
-                    if ui.selectable_label(mon.muted, "🔇").clicked() { mon.muted = !mon.muted; live_changed = true; if let Some(h) = &self.engine { h.set_monitor_mute(mon.muted); } }
-                    if ui.add(egui::Slider::new(&mut mon.volume, 0.0..=1.5).show_value(false)).changed() { live_changed = true; if let Some(h) = &self.engine { h.set_monitor_volume(mon.volume); } }
-                    meter(ui, *self.peaks.get("monitor:monitor").unwrap_or(&-90.0), 60.0);
-                }
+                ui.label(RichText::new("MicLink").size(18.0).strong());
+                let (dot, label) = if self.engine.is_some() { (c.ok, "Running") } else { (c.danger, "Stopped") };
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, dot);
+                ui.label(RichText::new(label).size(12.0).color(c.muted));
+                if self.xruns > 0 { caption(ui, format!("{} glitches", self.xruns)); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Restart engine").clicked() { structural = true; }
                     if ui.checkbox(&mut self.autostart, "Start with Windows").changed() {
                         let r = if self.autostart {
                             std::env::current_exe().map(|e| format!("\"{}\"", e.display())).map_err(Into::into).and_then(|c| autostart::enable(&c))
@@ -225,86 +213,108 @@ impl eframe::App for App {
                         if let Err(e) = r { self.error = Some(format!("autostart: {e}")); self.autostart = !self.autostart; }
                         self.cfg.autostart = self.autostart; self.save = true;
                     }
-                    if ui.button("Restart engine").clicked() { structural = true; }
+                    if ui.small_button("Check updates").clicked() { let _ = self.upd_check.send(()); }
+                    let st = self.upd.lock().unwrap().0.clone();
+                    caption(ui, format!("v{}{}", miclink_core::update::VERSION, if st.is_empty() { String::new() } else { format!(" · {st}") }));
                 });
             });
-            if let Some(e) = &self.error { ui.colored_label(Color32::from_rgb(230, 90, 90), e); }
-            ui.add_space(8.0);
+            if let Some(e) = &self.error { ui.add_space(4.0); ui.label(RichText::new(e).color(c.danger)); }
+            ui.add_space(12.0);
 
-            egui::ScrollArea::both().show(ui, |ui| {
-                // ---- header: outputs
-                ui.horizontal(|ui| {
-                    ui.add_space(COL_W + 23.0);
+            // ---- listening bar
+            if let Some(mon) = self.cfg.monitor.as_mut() {
+                card(ui, |ui| ui.horizontal(|ui| {
+                    ui.label("Listening to");
+                    let cur = mon.mix.as_ref().and_then(|id| self.cfg.mixes.iter().find(|m| &m.id == id)).map(|m| m.name.clone()).unwrap_or_else(|| "No output selected".into());
+                    egui::ComboBox::from_id_salt("monmix").selected_text(cur).show_ui(ui, |ui| {
+                        let mut sel = mon.mix.clone();
+                        ui.selectable_value(&mut sel, None, "No output selected");
+                        for m in &self.cfg.mixes { ui.selectable_value(&mut sel, Some(m.id.clone()), &m.name); }
+                        if sel != mon.mix { mon.mix = sel; live_changed = true; if let Some(h) = &self.engine { let _ = h.set_monitor_mix(mon.mix.as_deref()); } }
+                    });
+                    ui.label("on");
+                    if out_combo(ui, "mondev".into(), &mut mon.device, &self.out_names, 220.0) { structural = true; }
+                    ui.add_space(8.0);
+                    let (t, ch) = fader_row(ui, &mut mon.muted, &mut mon.volume, 120.0);
+                    if t { live_changed = true; if let Some(h) = &self.engine { h.set_monitor_mute(mon.muted); } }
+                    if ch { live_changed = true; if let Some(h) = &self.engine { h.set_monitor_volume(mon.volume); } }
+                    meter(ui, *self.peaks.get("monitor:monitor").unwrap_or(&-90.0), 80.0);
+                }));
+                ui.add_space(16.0);
+            }
+
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                // ---- outputs (columns)
+                ui.horizontal(|ui| { ui.add_space(COL_W + GAP); caption(ui, "Outputs"); });
+                ui.horizontal_top(|ui| {
+                    {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(COL_W, 24.0), egui::Sense::hover());
+                        ui.painter().text(rect.left_bottom() + Vec2::new(0.0, -2.0), egui::Align2::LEFT_BOTTOM, "Inputs", egui::FontId::proportional(12.0), c.muted);
+                    }
                     for mi in 0..self.cfg.mixes.len() {
                         let m = &mut self.cfg.mixes[mi];
-                        egui::Frame::new().fill(CELL).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| ui.vertical(|ui| {
-                            ui.set_width(COL_W - 16.0);
+                        card(ui, |ui| ui.vertical(|ui| {
+                            ui.set_width(COL_W - 24.0);
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut m.name).desired_width(COL_W - 90.0).font(egui::TextStyle::Button));
-                                if ui.small_button("FX").clicked() { self.fx_open = Some(Target::Mix(mi)); }
-                                if ui.small_button("✕").on_hover_text("Remove output").clicked() { m.id = "\0del".into(); }
+                                ui.add(egui::TextEdit::singleline(&mut m.name).frame(egui::Frame::NONE).desired_width(COL_W - 24.0 - 92.0).font(egui::TextStyle::Button));
+                                if ui.small_button("FX").on_hover_text("Effects").clicked() { self.fx_open = Some(Target::Mix(mi)); }
+                                if icon_button(ui, Icon::Close, None, "Remove output").clicked() { m.id = "\0del".into(); }
                             });
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(m.muted, "🔇").clicked() { m.muted = !m.muted; live_changed = true; if let Some(h) = &self.engine { let _ = h.set_mix_mute(&m.id, m.muted); } }
-                                if ui.add(egui::Slider::new(&mut m.volume, 0.0..=1.5).show_value(false)).changed() { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_mix_volume(&m.id, m.volume); } }
-                            });
-                            meter(ui, *self.peaks.get(&format!("mix:{}", m.id)).unwrap_or(&-90.0), COL_W - 16.0);
-                            if out_combo(ui, format!("mixdev{mi}"), &mut m.device, &self.out_names, COL_W - 24.0) { structural = true; }
+                            let (t, ch) = fader_row(ui, &mut m.muted, &mut m.volume, 84.0);
+                            if t { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_mix_mute(&m.id, m.muted); } }
+                            if ch { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_mix_volume(&m.id, m.volume); } }
+                            meter(ui, *self.peaks.get(&format!("mix:{}", m.id)).unwrap_or(&-90.0), COL_W - 24.0);
+                            if out_combo(ui, format!("mixdev{mi}"), &mut m.device, &self.out_names, COL_W - 24.0 - 24.0) { structural = true; }
                         }));
                     }
-                    if ui.add_sized([44.0, 44.0], egui::Button::new("+").fill(CELL)).on_hover_text("Add output").clicked() {
+                    if icon_button(ui, Icon::Plus, None, "Add output").clicked() {
                         let n = self.cfg.mixes.len() + 1;
                         self.cfg.mixes.push(MixCfg { id: format!("mix{}_{}", n, self.cfg.mixes.len()), name: format!("Output {n}"), device: None, volume: 1.0, muted: false, fx: vec![] });
                         structural = true;
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                // ---- rows: inputs
+                // ---- inputs (rows)
                 for ci in 0..self.cfg.channels.len() {
-                    ui.horizontal(|ui| {
-                        let c = &mut self.cfg.channels[ci];
-                        egui::Frame::new().fill(if c.muted { CELL_MUTED } else { CELL }).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| ui.vertical(|ui| {
-                            ui.set_width(COL_W - 16.0);
-                            ui.set_height(ROW_H);
+                    ui.horizontal_top(|ui| {
+                        let c0 = &mut self.cfg.channels[ci];
+                        card(ui, |ui| ui.vertical(|ui| {
+                            ui.set_width(COL_W - 24.0);
                             ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(COL_W - 90.0).font(egui::TextStyle::Button));
-                                if ui.small_button("FX").clicked() { self.fx_open = Some(Target::Channel(ci)); }
-                                if ui.small_button("✕").on_hover_text("Remove input").clicked() { c.id = "\0del".into(); }
+                                ui.add(egui::TextEdit::singleline(&mut c0.name).frame(egui::Frame::NONE).desired_width(COL_W - 24.0 - 92.0).font(egui::TextStyle::Button));
+                                if ui.small_button("FX").on_hover_text("Effects").clicked() { self.fx_open = Some(Target::Channel(ci)); }
+                                if icon_button(ui, Icon::Close, None, "Remove input").clicked() { c0.id = "\0del".into(); }
                             });
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(c.muted, "🔇").clicked() { c.muted = !c.muted; live_changed = true; if let Some(h) = &self.engine { let _ = h.set_channel_mute(&c.id, c.muted); } }
-                                if ui.add(egui::Slider::new(&mut c.volume, 0.0..=1.5).show_value(false)).changed() { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_channel_volume(&c.id, c.volume); } }
-                            });
-                            meter(ui, *self.peaks.get(&format!("channel:{}", c.id)).unwrap_or(&-90.0), COL_W - 16.0);
-                            if in_combo(ui, format!("chdev{ci}"), &mut c.kind, &mut c.device, &self.in_names, &self.out_names) { structural = true; }
+                            let (t, ch) = fader_row(ui, &mut c0.muted, &mut c0.volume, 84.0);
+                            if t { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_channel_mute(&c0.id, c0.muted); } }
+                            if ch { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_channel_volume(&c0.id, c0.volume); } }
+                            meter(ui, *self.peaks.get(&format!("channel:{}", c0.id)).unwrap_or(&-90.0), COL_W - 24.0);
+                            if in_combo(ui, format!("chdev{ci}"), &mut c0.kind, &mut c0.device, &self.in_names, &self.out_names, COL_W - 24.0 - 24.0) { structural = true; }
                         }));
                         let (cid, ncol) = (self.cfg.channels[ci].id.clone(), self.cfg.mixes.len());
                         for mi in 0..ncol {
                             let mid = self.cfg.mixes[mi].id.clone();
                             let blocked = self.engine.as_ref().is_some_and(|h| h.route_blocked(&cid, &mid));
                             if let Some(r) = self.cfg.routes.iter_mut().find(|r| r.channel == cid && r.mix == mid) {
-                                egui::Frame::new().fill(if blocked { CELL_BLOCKED } else if r.muted { CELL_MUTED } else { CELL }).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
-                                    ui.set_width(COL_W - 16.0);
-                                    ui.set_height(ROW_H + 20.0);
+                                card(ui, |ui| ui.vertical(|ui| {
+                                    ui.set_width(COL_W - 24.0);
+                                    ui.set_min_height(CELL_H);
+                                    ui.add_space(if blocked { 0.0 } else { (CELL_H - 28.0) / 2.0 });
                                     if blocked {
-                                        ui.label(RichText::new("⛔ blocked: would feed back\n(this input captures the device this output plays on)").small().weak());
+                                        caption(ui, "Blocked to prevent feedback");
+                                        caption(ui, "This input captures the device this output plays on.");
                                     } else {
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                if ui.selectable_label(r.muted, "🔇").clicked() { r.muted = !r.muted; live_changed = true; if let Some(h) = &self.engine { let _ = h.set_route_mute(&cid, &mid, r.muted); } }
-                                                if ui.add(egui::Slider::new(&mut r.gain, 0.0..=1.5).show_value(false)).changed() { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_route_gain(&cid, &mid, r.gain); } }
-                                            });
-                                            ui.label(RichText::new(format!("{:+.1} dB", 20.0 * r.gain.max(1e-4).log10())).small().weak());
-                                        });
+                                        let (t, ch) = fader_row(ui, &mut r.muted, &mut r.gain, 84.0);
+                                        if t { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_route_mute(&cid, &mid, r.muted); } }
+                                        if ch { live_changed = true; if let Some(h) = &self.engine { let _ = h.set_route_gain(&cid, &mid, r.gain); } }
                                     }
-                                });
+                                }));
                             }
                         }
                     });
-                    ui.add_space(4.0);
                 }
-                if ui.add_sized([COL_W, 40.0], egui::Button::new("+  Add input").fill(CELL)).clicked() {
+                if ui.add_sized([COL_W, 36.0], egui::Button::new("Add input")).clicked() {
                     let n = self.cfg.channels.len() + 1;
                     self.cfg.channels.push(ChannelCfg { id: format!("ch{}_{}", n, self.cfg.channels.len()), name: format!("Input {n}"), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![] });
                     structural = true;
@@ -316,39 +326,42 @@ impl eframe::App for App {
         if let Some(t) = self.fx_open {
             let mut open = true;
             let (title, id, fx) = match t {
-                Target::Channel(i) if i < self.cfg.channels.len() => (format!("FX: {}", self.cfg.channels[i].name), self.cfg.channels[i].id.clone(), Some(&mut self.cfg.channels[i].fx)),
-                Target::Mix(i) if i < self.cfg.mixes.len() => (format!("FX: {}", self.cfg.mixes[i].name), self.cfg.mixes[i].id.clone(), Some(&mut self.cfg.mixes[i].fx)),
-                _ => ("FX".into(), String::new(), None),
+                Target::Channel(i) if i < self.cfg.channels.len() => (format!("Effects · {}", self.cfg.channels[i].name), self.cfg.channels[i].id.clone(), Some(&mut self.cfg.channels[i].fx)),
+                Target::Mix(i) if i < self.cfg.mixes.len() => (format!("Effects · {}", self.cfg.mixes[i].name), self.cfg.mixes[i].id.clone(), Some(&mut self.cfg.mixes[i].fx)),
+                _ => ("Effects".into(), String::new(), None),
             };
             if let Some(fx) = fx {
                 let kind = kind_of(t);
                 let engine = self.engine.as_ref();
                 let plugins = &self.plugins;
                 let mut err: Option<String> = None;
-                egui::Window::new(title).open(&mut open).default_width(380.0).show(&ctx, |ui| {
+                egui::Window::new(title).open(&mut open).default_width(400.0).collapsible(false).show(&ctx, |ui| {
                     let mut remove = None;
+                    if fx.is_empty() { caption(ui, "No effects yet. Add one below."); }
                     for (i, e) in fx.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             let name = match e {
                                 FxCfg::Gain { .. } => "Gain".to_string(), FxCfg::Eq { .. } => "EQ".into(), FxCfg::Gate { .. } => "Gate".into(), FxCfg::Compressor { .. } => "Compressor".into(),
                                 FxCfg::Vst3 { path, .. } => format!("VST3 · {}", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy()),
                             };
-                            ui.strong(name);
-                            if matches!(e, FxCfg::Vst3 { .. }) && ui.small_button("Open editor").clicked() { open_editor = Some((t, i)); }
-                            if ui.small_button("remove").clicked() { remove = Some(i); }
+                            ui.label(RichText::new(name).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button(ui, Icon::Close, None, "Remove effect").clicked() { remove = Some(i); }
+                                if matches!(e, FxCfg::Vst3 { .. }) && ui.small_button("Open editor").clicked() { open_editor = Some((t, i)); }
+                            });
                         });
                         let mut ch = false;
                         match e {
-                            FxCfg::Gain { db } => { ch |= drag(ui, "dB", db, -60.0..=24.0); }
-                            FxCfg::Gate { threshold_db, release_ms } => { ch |= drag(ui, "threshold dB", threshold_db, -90.0..=0.0); ch |= drag(ui, "release ms", release_ms, 10.0..=1000.0); }
+                            FxCfg::Gain { db } => { ch |= drag(ui, "Gain (dB)", db, -60.0..=24.0); }
+                            FxCfg::Gate { threshold_db, release_ms } => { ch |= drag(ui, "Threshold (dB)", threshold_db, -90.0..=0.0); ch |= drag(ui, "Release (ms)", release_ms, 10.0..=1000.0); }
                             FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
-                                ch |= drag(ui, "threshold dB", threshold_db, -60.0..=0.0); ch |= drag(ui, "ratio", ratio, 1.0..=20.0);
-                                ch |= drag(ui, "attack ms", attack_ms, 0.1..=200.0); ch |= drag(ui, "release ms", release_ms, 10.0..=1000.0); ch |= drag(ui, "makeup dB", makeup_db, 0.0..=24.0);
+                                ch |= drag(ui, "Threshold (dB)", threshold_db, -60.0..=0.0); ch |= drag(ui, "Ratio", ratio, 1.0..=20.0);
+                                ch |= drag(ui, "Attack (ms)", attack_ms, 0.1..=200.0); ch |= drag(ui, "Release (ms)", release_ms, 10.0..=1000.0); ch |= drag(ui, "Makeup (dB)", makeup_db, 0.0..=24.0);
                             }
                             FxCfg::Eq { bands } => {
                                 for (bi, b) in bands.iter_mut().enumerate() {
                                     ui.horizontal(|ui| {
-                                        egui::ComboBox::from_id_salt(("band", i, bi)).selected_text(format!("{:?}", b.kind)).width(90.0).show_ui(ui, |ui| {
+                                        egui::ComboBox::from_id_salt(("band", i, bi)).selected_text(format!("{:?}", b.kind)).width(96.0).show_ui(ui, |ui| {
                                             for k in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf, BandKind::HighPass, BandKind::LowPass] { ch |= ui.selectable_value(&mut b.kind, k, format!("{k:?}")).changed(); }
                                         });
                                         ch |= ui.add(egui::DragValue::new(&mut b.freq).range(20.0..=20000.0).suffix(" Hz").speed(5.0)).drag_stopped();
@@ -356,7 +369,7 @@ impl eframe::App for App {
                                         ch |= ui.add(egui::DragValue::new(&mut b.q).range(0.2..=10.0).prefix("Q ").speed(0.02)).drag_stopped();
                                     });
                                 }
-                                if ui.small_button("+ band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
+                                if ui.small_button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
                             }
                             FxCfg::Vst3 { .. } => {}
                         }
@@ -371,15 +384,15 @@ impl eframe::App for App {
                     }
                     let mut add: Option<FxCfg> = None;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Add:");
+                        caption(ui, "Add");
                         if ui.button("EQ").clicked() { add = Some(FxCfg::Eq { bands: vec![BandCfg { kind: BandKind::HighPass, freq: 80.0, gain_db: 0.0, q: 0.707 }, BandCfg { kind: BandKind::Peak, freq: 3000.0, gain_db: 3.0, q: 1.0 }] }); }
                         if ui.button("Gate").clicked() { add = Some(FxCfg::Gate { threshold_db: -50.0, release_ms: 150.0 }); }
                         if ui.button("Compressor").clicked() { add = Some(FxCfg::Compressor { threshold_db: -18.0, ratio: 3.0, attack_ms: 10.0, release_ms: 120.0, makeup_db: 3.0 }); }
                         if ui.button("Gain").clicked() { add = Some(FxCfg::Gain { db: 0.0 }); }
-                        ui.menu_button("VST3 ▾", |ui| {
-                            if plugins.is_empty() { ui.label("no .vst3 found in Common Files\\VST3"); }
+                        ui.menu_button("VST3 plugin", |ui| {
+                            if plugins.is_empty() { ui.label("No .vst3 plugins found in Common Files\\VST3"); }
                             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                                for p in plugins { if ui.button(&p.name).clicked() { add = Some(FxCfg::Vst3 { path: p.path.to_string_lossy().into_owned(), state: None }); ui.close(); } }
+                                for pl in plugins { if ui.button(&pl.name).clicked() { add = Some(FxCfg::Vst3 { path: pl.path.to_string_lossy().into_owned(), state: None }); ui.close(); } }
                             });
                         });
                     });
@@ -414,14 +427,6 @@ impl eframe::App for App {
     }
 }
 
-fn main() -> eframe::Result {
-    let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 580.0]).with_min_inner_size([760.0, 420.0]).with_title("MicLink"),
-        ..Default::default()
-    };
-    eframe::run_native("MicLink", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
-}
-
 /// Checks GitHub releases at start and every 6 hours (or on demand) and installs updates by itself.
 fn spawn_updater(state: Arc<Mutex<(String, Option<String>)>>, rx: mpsc::Receiver<()>, auto: bool, ctx: egui::Context) {
     std::thread::spawn(move || {
@@ -444,4 +449,12 @@ fn spawn_updater(state: Arc<Mutex<(String, Option<String>)>>, rx: mpsc::Receiver
             ctx.request_repaint();
         }
     });
+}
+
+fn main() -> eframe::Result {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 640.0]).with_min_inner_size([800.0, 480.0]).with_title("MicLink"),
+        ..Default::default()
+    };
+    eframe::run_native("MicLink", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
