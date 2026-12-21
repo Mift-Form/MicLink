@@ -106,7 +106,8 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
         Popup::Channel(pos) => popup_area(ctx, "popup_channel", pos, 360.0, true, |ui| {
             search_box(ui, &mut app.create_query);
             let q = app.create_query.clone();
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            let room = (ctx.content_rect().height() - 330.0).max(360.0);
+            egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
                 let mics: Vec<&String> = app.in_names.iter().filter(|n| !is_virtual(n) && matches(&q, n)).collect();
                 if !mics.is_empty() { section(ui, "Input devices"); }
                 for n in mics { if menu_row(ui, None, Glyph::Mic, n, None).clicked() { pend.new_device_channel = Some(n.clone()); close = true; } }
@@ -126,7 +127,7 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
         Popup::Output(pos) => popup_area(ctx, "popup_output", pos, 360.0, false, |ui| {
             search_box(ui, &mut app.create_query);
             let q = app.create_query.clone();
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).min_scrolled_height(320.0).show(ui, |ui| {
                 let outs: Vec<&String> = app.out_names.iter().filter(|n| !is_virtual(n) && matches(&q, n)).collect();
                 if !outs.is_empty() { section(ui, "Output devices"); }
                 for n in outs { if menu_row(ui, None, Glyph::Headphones, n, None).clicked() { pend.new_output_device = Some(n.clone()); close = true; } }
@@ -139,7 +140,7 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
             let q = app.app_query.clone();
             let Some(Target::Channel(ci)) = app.edit_open else { close = true; return };
             let mut picked: Option<AppRef> = None;
-            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(340.0).min_scrolled_height(340.0).show(ui, |ui| {
                 for (title, list, icons) in [("Active apps", &active, &active_icons), ("Running apps", &running, &running_icons)] {
                     let idx: Vec<usize> = (0..list.len()).filter(|&i| matches(&q, &list[i].name)).collect();
                     if idx.is_empty() { continue; }
@@ -159,7 +160,8 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
             search_box(ui, &mut app.app_query);
             let q = app.app_query.clone();
             let dark = ctx.theme() == egui::Theme::Dark;
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            let room = (ctx.content_rect().height() - 330.0).max(360.0);
+            egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
                 let built: [(&str, &str, FxCfg); 4] = [
                     ("eq", "Equalizer", FxCfg::Eq { bands: vec![BandCfg { kind: BandKind::HighPass, freq: 80.0, gain_db: 0.0, q: 0.707 }, BandCfg { kind: BandKind::Peak, freq: 3000.0, gain_db: 3.0, q: 1.0 }] }),
                     ("gate", "Noise gate", FxCfg::Gate { threshold_db: -50.0, release_ms: 150.0 }),
@@ -315,7 +317,7 @@ fn fx_hint(k: &str) -> &'static str {
 /// Menu row for an effect: its colour dot, name and a short hint.
 fn fx_row(ui: &mut egui::Ui, col: Color32, label: &str, detail: &str) -> egui::Response {
     let c = p(ui);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
     ui.painter().rect_filled(rect, 10.0, c.tile_hover.gamma_multiply(hv));
@@ -336,7 +338,10 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
     let mut remove = None;
     if fx.is_empty() { caption(ui, "No effects yet. Add one to shape this sound."); }
     for i in 0..fx.len() {
-        let (k, name) = fx_kind(&fx[i]);
+        let (k, mut name) = fx_kind(&fx[i]);
+        let plugin = fx[i].as_plugin().and_then(|f| engine?.fx_plugin(kind, id, i, f.1));
+        if let Some(h) = &plugin { if !h.name.is_empty() { name = h.name.clone(); } }
+        let loading = pend.loading_or_rebuilding;
         let col = fx_color(k, dark);
         let key = (id.to_string(), i);
         let open = expanded.contains(&key);
@@ -361,7 +366,8 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                     if let Some(h) = engine { let _ = h.fx_set_enabled(kind, id, i, on); }
                     pend.live = true;
                 }
-                if fx[i].as_plugin().is_some() && glyph_button(&mut child, Glyph::Window, None, "Open the plugin's window").clicked() { pend.plugin_window = Some((t, i)); }
+                if plugin.is_some() && glyph_button(&mut child, Glyph::Window, None, "Open the plugin's window").clicked() { pend.plugin_window = Some((t, i)); }
+                if fx[i].as_plugin().is_some() && plugin.is_none() && !loading { ui.painter().text(hr.right_center() - Vec2::new(160.0, 0.0), Align2::RIGHT_CENTER, "Not loaded", egui::FontId::proportional(12.0), c.danger); }
                 glyph_at(&child, hr.right_center() - Vec2::new(142.0, 0.0), if open { Glyph::ChevronUp } else { Glyph::Chevron }, c.muted);
                 if open {
                     ui.add_space(6.0);
@@ -400,10 +406,12 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                                 if ui.button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
                             }
                             FxCfg::Vst3 { .. } | FxCfg::Vst2 { .. } => {
+                                // still loading looks like nothing; only a plugin that failed says so
+                                if plugin.is_none() && !loading { caption(ui, "This plugin could not be loaded. Sound passes through unchanged."); return; }
                                 let b = ui.add_sized([ui.available_width(), 36.0], egui::Button::new("      Open the plugin's window"));
                                 glyph_at(ui, b.rect.center() - Vec2::new(92.0, 0.0), Glyph::Window, col);
                                 if b.clicked() { pend.plugin_window = Some((t, i)); }
-                                if let Some(h) = engine.and_then(|h| h.fx_plugin(kind, id, i, &fx[i].as_plugin()?.1)) { plugin_params(ui, &h, &(kind, id.to_string(), i), col, pend); }
+                                if let Some(h) = &plugin { plugin_params(ui, h, &(kind, id.to_string(), i), col, pend); }
                             }
                         }
                     });

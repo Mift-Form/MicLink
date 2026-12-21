@@ -59,6 +59,8 @@ pub struct Pending {
     /// an effect was removed from this strip
     pub fx_removed: Option<(StripKind, String)>,
     pub pick_folder: bool,
+    /// Set before drawing: plugins may be on their way.
+    pub loading_or_rebuilding: bool,
     pub fx: Option<Target>,
     pub edit: Option<Target>,
     pub toggle_settings: bool,
@@ -121,6 +123,8 @@ pub struct App {
     pub popup: Option<Popup>,
     pub edit_tab: usize,
     pub selftest: Option<std::time::Instant>,
+    /// Test hook, see `run_stress`.
+    stress: Option<(std::time::Instant, u32)>,
     pub icons: HashMap<String, Option<egui::TextureHandle>>,
     /// cable names being created right now (so two quick adds never pick the same name)
     pub reserved: HashSet<String>,
@@ -211,7 +215,7 @@ impl App {
             ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, peaks: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs_rx: None, devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
-            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
+            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
             sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
@@ -234,6 +238,7 @@ impl App {
             }
             Ok("addfx") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.popup = Some(Popup::AddEffect(egui::pos2(602.0, 215.0))); }
             Ok("settings") => app.settings_open = true,
+            Ok("stress") => app.stress = Some((std::time::Instant::now(), 0)),
             Ok("selftest") => {
                 app.selftest = Some(std::time::Instant::now());
                 app.add_channel("Selftest", vec![AppRef { exe: "tone.exe".into(), name: "Tone".into(), path: None }], false);
@@ -241,6 +246,27 @@ impl App {
             _ => {}
         }
         app
+    }
+
+    /// Test hook (MICLINK_PREVIEW=stress): rebuilds, bypass and removal with the plugins of the first channel running.
+    /// Each line on stderr shows whether their settings survived.
+    fn run_stress(&mut self) {
+        let Some((at, step)) = self.stress else { return };
+        if at.elapsed().as_millis() < 1500 || self.rebuild.is_some() || self.engine.is_none() || self.cfg.channels.is_empty() { return; }
+        self.stress = Some((std::time::Instant::now(), step + 1));
+        let id = self.cfg.channels[0].id.clone();
+        let h = self.engine.clone().unwrap();
+        let live: Vec<_> = self.cfg.channels[0].fx.iter().enumerate().filter_map(|(i, f)| h.fx_plugin(StripKind::Channel, &id, i, f.as_plugin()?.1)).collect();
+        match step {
+            0 => for p in &live { if let Some(x) = p.params().iter().find(|x| x.steps == 0) { p.set_param(x.id, 0.3); } },
+            2 | 3 | 4 | 5 => self.restart = true,
+            6 | 7 => { self.cfg.channels[0].fx_on = vec![step == 7; self.cfg.channels[0].fx.len()]; h.sync_live(&self.cfg); }
+            8 | 9 if !self.cfg.channels[0].fx.is_empty() => { self.cfg.channels[0].fx.remove(0); self.cfg.channels[0].fx_on.remove(0); let _ = h.fx_remove(StripKind::Channel, &id, 0); }
+            10 => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+        let vals: Vec<_> = live.iter().map(|p| format!("{}={:.2}", p.name, p.params().iter().find(|x| x.steps == 0).map_or(-1.0, |x| x.value))).collect();
+        eprintln!("[stress] step {step}: {vals:?}");
     }
 
     /// Start-up housekeeping: re-create cables the service lost and drop stale "MicLink ..." cables no channel uses.
@@ -655,6 +681,13 @@ impl App {
         std::thread::spawn(move || { let _ = tx.send(plugin::scan(&dirs)); ctx.request_repaint(); });
     }
 
+    /// Is this device named by a strip? A strip on "default" may follow any device that is not one of our cables.
+    fn uses_device(&self, name: &str) -> bool {
+        let n = name.to_lowercase();
+        self.cfg.channels.iter().map(|c| &c.device).chain(self.cfg.mixes.iter().map(|m| &m.device))
+            .any(|d| match d { Some(d) => n.contains(&d.to_lowercase()), None => !name.contains("MicLink") && !name.contains("Virtual Audio") })
+    }
+
     /// Results of small background tasks: plugin scan, folder picker, device list.
     fn poll_background(&mut self) {
         if let Some(s) = self.scan_rx.as_ref().and_then(|rx| rx.try_recv().ok()) { self.plugins = s; self.scan_rx = None; }
@@ -668,7 +701,10 @@ impl App {
         if let Some((i, o)) = self.devs_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.devs_rx = None;
             // something was plugged in or out: strips waiting for a device may work now, others may have lost theirs
-            if (&i, &o) != (&self.in_names, &self.out_names) { if !self.unavailable.is_empty() { self.restart = true; self.retries = 0; } self.in_names = i; self.out_names = o; }
+            let before: HashSet<String> = self.in_names.iter().chain(&self.out_names).cloned().collect();
+            let now: HashSet<String> = i.iter().chain(&o).cloned().collect();
+            if before.symmetric_difference(&now).any(|n| self.uses_device(n)) { self.restart = true; self.retries = 0; }
+            self.in_names = i; self.out_names = o;
         }
         if self.devs_rx.is_none() && self.devs_at.elapsed().as_secs() >= 4 {
             self.devs_at = std::time::Instant::now();
@@ -737,6 +773,8 @@ impl eframe::App for App {
         self.poll_windows();
         self.poll_meters();
         self.poll_rebuild();
+        if self.rebuild.is_none() && self.engine.as_ref().is_some_and(|h| h.device_lost()) { self.restart = true; self.retries = 0; }
+        self.run_stress();
         if self.engine.is_some() && self.preview_add.is_some() { let fx = self.preview_add.take().unwrap(); self.add_effect_to_target(fx); }
         if self.loading.is_empty() && self.rebuild.is_none() && !self.restart && self.preview_add.is_none() { if let Some((t, i)) = self.window_when_ready.take() { self.open_plugin_window(t, i); } }
         // plugin settings changed by the user are saved shortly after
@@ -745,7 +783,7 @@ impl eframe::App for App {
             if !self.sync_states().is_empty() { self.save = true; }
         }
         if self.selftest.is_some_and(|t| t.elapsed().as_secs() > 18) && !self.cfg.channels.is_empty() { self.selftest = None; self.remove_target(Target::Channel(0)); }
-        let mut pend = Pending::default();
+        let mut pend = Pending { loading_or_rebuilding: !self.loading.is_empty() || self.rebuild.is_some() || self.restart, ..Default::default() };
         views::draw(self, ui, &mut pend);
         dialogs::draw(self, &ctx, &mut pend);
         self.apply(pend);

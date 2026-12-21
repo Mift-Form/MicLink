@@ -48,6 +48,8 @@ struct Shared {
     mixes: Vec<Strip>,
     routes: Vec<Route>,
     monitor: Monitor,
+    /// A device in use disappeared (unplugged, removed).
+    lost: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +157,7 @@ impl Engine {
             muted: cfg.monitor.as_ref().is_some_and(|m| m.muted).into(),
             peak: AF::new(0.0),
         };
-        let shared = Arc::new(Shared { channels, mixes, routes, monitor });
+        let shared = Arc::new(Shared { channels, mixes, routes, monitor, lost: false.into() });
         let mix_ids = cfg.mixes.iter().map(|m| m.id.clone()).collect();
 
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -268,6 +270,8 @@ impl EngineHandle {
     }
     /// The live plugin in a slot. `path` guards against slots that moved while a new engine is on its way.
     pub fn fx_plugin(&self, k: StripKind, id: &str, index: usize, path: &str) -> Option<Handle> { lock(self.chain_ref(k, id).ok()?.0).get(index)?.plugin().filter(|p| p.path == path) }
+    /// A device in use disappeared since the last call: the engine must be rebuilt.
+    pub fn device_lost(&self) -> bool { self.shared.lost.swap(false, Relaxed) }
     /// Sample rate a strip's effects run at.
     pub fn fx_rate(&self, k: StripKind, id: &str) -> Option<u32> { self.chain_ref(k, id).ok().map(|c| c.1) }
 
@@ -303,8 +307,12 @@ impl Drop for EngineHandle { fn drop(&mut self) { self.stop(); } }
 
 // ---------------------------------------------------------------- stream construction
 
-fn err_cb(who: String) -> impl FnMut(cpal::Error) + Send + 'static {
-    move |e| eprintln!("[miclink] stream error on {who}: {e}")
+fn err_cb(sh: Arc<Shared>, who: String) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |e| {
+        // cpal passes AUDCLNT_E_DEVICE_INVALIDATED (0x88890004) on as a plain OS error
+        if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated) || e.to_string().contains("-2004287484") { sh.lost.store(true, Relaxed); }
+        eprintln!("[miclink] stream error on {who}: {e}")
+    }
 }
 
 struct ChanOut { prod: Producer<f32> }
@@ -377,7 +385,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
             SourceKind::Capture => ins[ci].0.default_input_config()?.into(),
             SourceKind::Loopback => ins[ci].0.default_output_config()?.into(),
         };
-        match ins[ci].0.build_input_stream(conf, cb, err_cb(format!("channel '{}'", c.id)), None) {
+        match ins[ci].0.build_input_stream(conf, cb, err_cb(sh.clone(), format!("channel '{}'", c.id)), None) {
             Ok(s) => streams.push(s),
             Err(e) => failures.push(format!("channel '{}': cannot open device: {e}", c.id)),
         }
@@ -427,7 +435,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
             }
         };
         let conf: cpal::StreamConfig = outs[mi].0.default_output_config()?.into();
-        match outs[mi].0.build_output_stream(conf, cb, err_cb(format!("mix '{}'", m.id)), None) {
+        match outs[mi].0.build_output_stream(conf, cb, err_cb(sh.clone(), format!("mix '{}'", m.id)), None) {
             Ok(s) => streams.push(s),
             Err(e) => failures.push(format!("mix '{}': cannot open device: {e}", m.id)),
         }
@@ -459,7 +467,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
             }
         };
         let conf: cpal::StreamConfig = dev.default_output_config()?.into();
-        match dev.build_output_stream(conf, cb, err_cb("monitor".into()), None) {
+        match dev.build_output_stream(conf, cb, err_cb(sh.clone(), "monitor".into()), None) {
             Ok(s) => streams.push(s),
             Err(e) => failures.push(format!("monitor: cannot open device: {e}")),
         }
