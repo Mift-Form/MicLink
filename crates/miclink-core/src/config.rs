@@ -18,7 +18,8 @@ pub struct CableRef { pub serial: String, pub name: String }
 
 /// An application routed into a category channel, identified by its executable name (e.g. `chrome.exe`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppRef { pub exe: String, pub name: String }
+pub struct AppRef { pub exe: String, pub name: String, /// Full path of the executable (for its icon); filled when the app is added.
+    #[serde(default)] pub path: Option<String> }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelCfg {
@@ -39,6 +40,9 @@ pub struct ChannelCfg {
     /// Apps whose audio is sent into the cable.
     #[serde(default)]
     pub apps: Vec<AppRef>,
+    /// Cable still being created: shown right away, not opened by the engine yet. Not saved.
+    #[serde(skip)]
+    pub pending: bool,
     #[serde(default)]
     pub fx: Vec<FxCfg>,
 }
@@ -59,6 +63,8 @@ pub struct MixCfg {
     /// Output category: a cable whose playback side this mix plays on (apps like OBS record from its recording side).
     #[serde(default)]
     pub cable: Option<CableRef>,
+    #[serde(skip)]
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,13 +147,13 @@ fn d_gate_release() -> f32 { 150.0 }
 
 impl ChannelCfg {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], cable: None, apps: vec![] }
+        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], cable: None, apps: vec![], pending: false }
     }
 }
 
 impl MixCfg {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        MixCfg { id: id.into(), name: name.into(), device: None, volume: 1.0, muted: false, fx: vec![], cable: None }
+        MixCfg { id: id.into(), name: name.into(), device: None, volume: 1.0, muted: false, fx: vec![], cable: None, pending: false }
     }
 }
 

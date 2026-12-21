@@ -28,13 +28,14 @@ pub enum Target { Channel(usize), Mix(usize) }
 
 /// Work that must not block the UI (creating a cable takes ~3 s).
 pub enum Job {
-    AddChannelCable { name: String, apps: Vec<AppRef>, edit: bool },
-    AddOutputCable { name: String },
+    /// The channel/output with this id is already on screen (pending); create the cable that backs it.
+    AddChannelCable { id: String, label: String },
+    AddOutputCable { id: String, label: String },
     RemoveCable(String),
 }
 pub enum JobDone {
-    Channel { name: String, apps: Vec<AppRef>, edit: bool, cable: Result<Cable, String> },
-    Output { name: String, cable: Result<Cable, String> },
+    Channel { id: String, cname: String, cable: Result<Cable, String> },
+    Output { id: String, cname: String, cable: Result<Cable, String> },
     Removed(Result<(), String>),
 }
 
@@ -49,6 +50,9 @@ pub struct Pending {
     pub edit: Option<Target>,
     pub toggle_settings: bool,
     pub jobs: Vec<Job>,
+    /// (label, apps, open the editor) -> appears immediately, cable follows
+    pub add_channel: Option<(String, Vec<AppRef>, bool)>,
+    pub add_output: Option<String>,
     pub new_device_channel: Option<String>,
     pub new_loopback_channel: Option<String>,
     pub new_output_device: Option<String>,
@@ -90,6 +94,9 @@ pub struct App {
     pub popup: Option<Popup>,
     pub edit_tab: usize,
     pub selftest: Option<std::time::Instant>,
+    pub icons: HashMap<String, Option<egui::TextureHandle>>,
+    /// cable names being created right now (so two quick adds never pick the same name)
+    pub reserved: HashSet<String>,
 }
 
 pub fn ensure_matrix(cfg: &mut Config) {
@@ -144,7 +151,7 @@ impl App {
             cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0,
             in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None, edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, busy: 0, unavailable: HashSet::new(),
-            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None,
+            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(),
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
         app.restart_engine();
@@ -157,7 +164,7 @@ impl App {
             Ok("settings") => app.settings_open = true,
             Ok("selftest") => {
                 app.selftest = Some(std::time::Instant::now());
-                app.spawn_job(Job::AddChannelCable { name: "Selftest".into(), apps: vec![AppRef { exe: "tone.exe".into(), name: "Tone".into() }], edit: false });
+                app.add_channel("Selftest", vec![AppRef { exe: "tone.exe".into(), name: "Tone".into(), path: None }], false);
             }
             _ => {}
         }
@@ -176,22 +183,65 @@ impl App {
     pub fn spawn_job(&mut self, job: Job) {
         let tx = self.jobs_tx.clone();
         // the cable is always "MicLink <label>" (unique), whatever the channel is called
-        let cname = match &job { Job::AddChannelCable { name, .. } | Job::AddOutputCable { name } => Some(self.cable_name(name)), _ => None };
+        let cname = match &job { Job::AddChannelCable { label, .. } | Job::AddOutputCable { label, .. } => Some(self.cable_name(label)), _ => None };
+        if let Some(n) = &cname { self.reserved.insert(n.clone()); }
         self.busy += 1;
         std::thread::spawn(move || {
             let done = match job {
-                Job::AddChannelCable { name, apps, edit } => { let cable = cables::add(cname.as_deref().unwrap_or(&name)).map_err(|e| format!("{e:#}")); JobDone::Channel { name, apps, edit, cable } }
-                Job::AddOutputCable { name } => { let cable = cables::add(cname.as_deref().unwrap_or(&name)).map_err(|e| format!("{e:#}")); JobDone::Output { name, cable } }
+                Job::AddChannelCable { id, .. } => { let cname = cname.unwrap_or_default(); let cable = cables::add(&cname).map_err(|e| format!("{e:#}")); JobDone::Channel { id, cname, cable } }
+                Job::AddOutputCable { id, .. } => { let cname = cname.unwrap_or_default(); let cable = cables::add(&cname).map_err(|e| format!("{e:#}")); JobDone::Output { id, cname, cable } }
                 Job::RemoveCable(serial) => JobDone::Removed(cables::remove(&serial).map_err(|e| format!("{e:#}"))),
             };
             let _ = tx.send(done);
         });
     }
 
+    /// New category channel: it appears at once (pending) and its cable is created in the background.
+    pub fn add_channel(&mut self, label: &str, apps: Vec<AppRef>, edit: bool) {
+        let id = self.next_id("ch");
+        let mut ch = ChannelCfg::new(id.clone(), label);
+        ch.apps = apps;
+        ch.pending = true;
+        self.cfg.channels.push(ch);
+        ensure_matrix(&mut self.cfg);
+        if edit { self.edit_open = Some(Target::Channel(self.cfg.channels.len() - 1)); self.edit_tab = 0; }
+        self.spawn_job(Job::AddChannelCable { id, label: label.to_string() });
+    }
+
+    pub fn add_output(&mut self, label: &str) {
+        let id = self.next_id("mix");
+        let mut m = MixCfg::new(id.clone(), label);
+        m.pending = true;
+        self.cfg.mixes.push(m);
+        ensure_matrix(&mut self.cfg);
+        self.spawn_job(Job::AddOutputCable { id, label: label.to_string() });
+    }
+
+    /// The config as it should be saved: pending strips (no cable yet) are not persisted.
+    fn persistable(&self) -> Config {
+        let mut c = self.cfg.clone();
+        c.channels.retain(|x| !x.pending);
+        c.mixes.retain(|x| !x.pending);
+        let (cs, ms): (Vec<_>, Vec<_>) = (c.channels.iter().map(|x| x.id.clone()).collect(), c.mixes.iter().map(|x| x.id.clone()).collect());
+        c.routes.retain(|r| cs.contains(&r.channel) && ms.contains(&r.mix));
+        c
+    }
+
+    /// Shell icon of an executable as a GPU texture (cached; `None` when it has none).
+    pub fn icon(&mut self, ctx: &egui::Context, path: &str) -> Option<egui::TextureId> {
+        if path.is_empty() { return None; }
+        if !self.icons.contains_key(path) {
+            let tex = miclink_core::policy::icon_rgba(path, 64).map(|(w, h, px)| ctx.load_texture(format!("icon:{path}"), egui::ColorImage::from_rgba_premultiplied([w, h], &px), egui::TextureOptions::LINEAR));
+            self.icons.insert(path.to_string(), tex);
+        }
+        self.icons.get(path).and_then(|t| t.as_ref()).map(|t| t.id())
+    }
+
     /// Unique cable name "MicLink <label>".
     pub fn cable_name(&self, label: &str) -> String {
         let base = cables::clean_name(&format!("MicLink {label}"));
-        let taken: HashSet<String> = self.cfg.channels.iter().filter_map(|c| c.cable.as_ref()).chain(self.cfg.mixes.iter().filter_map(|m| m.cable.as_ref())).map(|c| c.name.clone()).collect();
+        let mut taken: HashSet<String> = self.cfg.channels.iter().filter_map(|c| c.cable.as_ref()).chain(self.cfg.mixes.iter().filter_map(|m| m.cable.as_ref())).map(|c| c.name.clone()).collect();
+        taken.extend(self.reserved.iter().cloned());
         let mut n = 1;
         let mut name = base.clone();
         while taken.contains(&name) { n += 1; name = format!("{base} {n}"); }
@@ -207,28 +257,39 @@ impl App {
         while let Ok(done) = self.jobs_rx.try_recv() {
             self.busy = self.busy.saturating_sub(1);
             match done {
-                JobDone::Channel { name, apps, edit, cable } => match cable {
-                    Ok(cb) => {
-                        let mut ch = ChannelCfg::new(self.next_id("ch"), name);
-                        ch.device = Some(cables::recording_name(&cb.name));
-                        ch.cable = Some(CableRef { serial: cb.serial, name: cb.name });
-                        ch.apps = apps;
-                        self.cfg.channels.push(ch);
-                        if edit { self.edit_open = Some(Target::Channel(self.cfg.channels.len() - 1)); }
-                        self.restart = true; self.router_dirty = true;
+                JobDone::Channel { id, cname, cable } => {
+                    self.reserved.remove(&cname);
+                    let idx = self.cfg.channels.iter().position(|c| c.id == id);
+                    match (cable, idx) {
+                        (Ok(cb), Some(i)) => {
+                            let ch = &mut self.cfg.channels[i];
+                            ch.device = Some(cables::recording_name(&cb.name));
+                            ch.cable = Some(CableRef { serial: cb.serial, name: cb.name });
+                            ch.pending = false;
+                            self.restart = true; self.router_dirty = true; self.save = true;
+                        }
+                        // removed while its cable was being created: the cable is not wanted any more
+                        (Ok(cb), None) => self.spawn_job(Job::RemoveCable(cb.serial)),
+                        (Err(e), Some(i)) => { self.cfg.channels.remove(i); self.edit_open = None; self.error = Some(e); ensure_matrix(&mut self.cfg); }
+                        (Err(e), None) => self.error = Some(e),
                     }
-                    Err(e) => self.error = Some(e),
-                },
-                JobDone::Output { name, cable } => match cable {
-                    Ok(cb) => {
-                        let mut m = MixCfg::new(self.next_id("mix"), name);
-                        m.device = Some(cables::playback_name(&cb.name));
-                        m.cable = Some(CableRef { serial: cb.serial, name: cb.name });
-                        self.cfg.mixes.push(m);
-                        self.restart = true;
+                }
+                JobDone::Output { id, cname, cable } => {
+                    self.reserved.remove(&cname);
+                    let idx = self.cfg.mixes.iter().position(|m| m.id == id);
+                    match (cable, idx) {
+                        (Ok(cb), Some(i)) => {
+                            let m = &mut self.cfg.mixes[i];
+                            m.device = Some(cables::playback_name(&cb.name));
+                            m.cable = Some(CableRef { serial: cb.serial, name: cb.name });
+                            m.pending = false;
+                            self.restart = true; self.save = true;
+                        }
+                        (Ok(cb), None) => self.spawn_job(Job::RemoveCable(cb.serial)),
+                        (Err(e), Some(i)) => { self.cfg.mixes.remove(i); self.edit_open = None; self.error = Some(e); ensure_matrix(&mut self.cfg); }
+                        (Err(e), None) => self.error = Some(e),
                     }
-                    Err(e) => self.error = Some(e),
-                },
+                }
                 JobDone::Removed(r) => if let Err(e) = r { self.error = Some(e); },
             }
         }
@@ -251,7 +312,7 @@ impl App {
 
     pub fn save_config(&mut self) {
         self.sync_states();
-        let _ = self.cfg.save(&self.path);
+        let _ = self.persistable().save(&self.path);
         self.save = false;
         self.last_state_sync = std::time::Instant::now();
     }
@@ -266,11 +327,13 @@ impl App {
         let mut ecfg = self.cfg.clone();
         self.unavailable.clear();
         ecfg.channels.retain(|c| {
+            if c.pending { return false; } // cable still being created
             let ok = devices::find(c.device.as_deref(), c.kind == SourceKind::Loopback).is_ok();
             if !ok { self.unavailable.insert(format!("c:{}", c.id)); }
             ok
         });
         ecfg.mixes.retain(|m| {
+            if m.pending { return false; }
             let ok = devices::find(m.device.as_deref(), true).is_ok();
             if !ok { self.unavailable.insert(format!("m:{}", m.id)); }
             ok
@@ -281,7 +344,7 @@ impl App {
             Ok(h) => { self.engine = Some(h); self.error = None; }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
-        let _ = self.cfg.save(&self.path);
+        let _ = self.persistable().save(&self.path);
     }
 
     /// Tell the router which executable must play on which cable.
@@ -350,6 +413,8 @@ impl App {
         if p.toggle_settings { self.settings_open = !self.settings_open; }
         if let Some((t, i)) = p.plugin_editor { self.open_plugin_editor(t, i); }
         for j in p.jobs { self.spawn_job(j); }
+        if let Some((label, apps, edit)) = p.add_channel { self.add_channel(&label, apps, edit); }
+        if let Some(label) = p.add_output { self.add_output(&label); }
         if let Some(d) = p.new_device_channel {
             let mut ch = ChannelCfg::new(self.next_id("ch"), short_name(&d));
             ch.device = Some(d);

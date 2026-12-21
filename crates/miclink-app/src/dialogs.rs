@@ -1,50 +1,62 @@
-//! Floating UI: create-channel / create-output / add-app menus, the channel editor (Apps, Audio effects) and Settings.
-use crate::theme::{caption, glyph_at, glyph_button, icon_tile, p, tile_hue, Glyph};
-use crate::{kind_of, App, Job, Pending, Popup, Target};
-use eframe::egui::{self, Align, Align2, Color32, Layout, RichText, Sense, Vec2};
+//! Floating UI: menus (create channel / output / add app), the channel editor and Settings.
+//! Dialogs are opaque (own colour, border, dimmed backdrop) and animate in; effects get one hue each.
+use crate::theme::{appear, caption, ease, fx_color, glyph_at, glyph_button, icon_tile, lerp_color, level_bar, p, paint_texture, param_slider, reset_appear, spinner, tile_hue, Glyph, Pal};
+use crate::{kind_of, App, Pending, Popup, Target};
+use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureId, Vec2};
 use miclink_core::autostart;
 use miclink_core::config::{AppRef, BandCfg, BandKind, FxCfg, SourceKind};
 use miclink_core::EngineHandle;
 
 fn is_virtual(name: &str) -> bool { name.contains("MicLink") || name.contains("Virtual Audio") }
+fn matches(q: &str, s: &str) -> bool { q.is_empty() || s.to_lowercase().contains(&q.to_lowercase()) }
+fn pal_of(ctx: &egui::Context) -> Pal { crate::theme::pal(ctx.theme() == egui::Theme::Dark) }
 
-/// One selectable row inside a menu: glyph + label (+ muted detail).
-fn menu_row(ui: &mut egui::Ui, glyph: Glyph, label: &str, detail: Option<&str>) -> egui::Response {
+/// Opaque dialog frame that fades in.
+fn dialog_frame(c: &Pal, t: f32) -> egui::Frame {
+    egui::Frame::new().fill(c.elevated.gamma_multiply(t)).stroke(Stroke::new(1.0, c.tile_border.gamma_multiply(t))).corner_radius(12.0).inner_margin(20.0)
+}
+
+/// One selectable row inside a menu: icon + label (+ muted detail). Hover fades in.
+fn menu_row(ui: &mut egui::Ui, tex: Option<TextureId>, glyph: Glyph, label: &str, detail: Option<&str>) -> egui::Response {
     let c = p(ui);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() { ui.painter().rect_filled(rect, 4.0, c.tile_hover); }
-    glyph_at(ui, rect.left_center() + Vec2::new(18.0, 0.0), glyph, c.muted);
-    ui.painter().text(rect.left_center() + Vec2::new(38.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), c.text);
-    if let Some(d) = detail { ui.painter().text(rect.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, d, egui::FontId::proportional(12.0), c.muted); }
+    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
+    ui.painter().rect_filled(rect, 6.0, c.tile_hover.gamma_multiply(hv));
+    let icon_c = rect.left_center() + Vec2::new(22.0, 0.0);
+    match tex {
+        Some(t) => paint_texture(ui.painter(), t, Rect::from_center_size(icon_c, Vec2::splat(22.0))),
+        None => glyph_at(ui, icon_c, glyph, c.muted),
+    }
+    ui.painter().text(rect.left_center() + Vec2::new(44.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), c.text);
+    if let Some(d) = detail { ui.painter().text(rect.right_center() - Vec2::new(12.0, 0.0), Align2::RIGHT_CENTER, d, egui::FontId::proportional(12.0), c.muted); }
     resp
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
     let c = p(ui);
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.label(RichText::new(title).size(12.0).color(c.muted));
     let y = ui.cursor().top();
-    ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, c.tile_border));
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, c.tile_border));
     ui.add_space(4.0);
 }
 
-fn matches(q: &str, s: &str) -> bool { q.is_empty() || s.to_lowercase().contains(&q.to_lowercase()) }
-
-/// Floating menu at `pos`; returns its rect so the caller can close it on an outside click.
-fn popup_area(ctx: &egui::Context, id: &str, pos: egui::Pos2, width: f32, anchor_above: bool, add: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
+/// Floating menu at `pos`, fading and sliding in; returns its rect.
+fn popup_area(ctx: &egui::Context, id: &str, pos: Pos2, width: f32, above: bool, add: impl FnOnce(&mut egui::Ui)) -> Rect {
     let c = pal_of(ctx);
+    let t = appear(ctx, egui::Id::new(("popup_in", id)), 0.16);
+    let slide = (1.0 - t) * if above { 8.0 } else { -8.0 };
     let mut area = egui::Area::new(egui::Id::new(id)).order(egui::Order::Foreground).constrain(true);
-    area = if anchor_above { area.pivot(Align2::LEFT_BOTTOM).fixed_pos(pos) } else { area.fixed_pos(pos) };
+    area = if above { area.pivot(Align2::LEFT_BOTTOM).fixed_pos(pos + Vec2::new(0.0, slide)) } else { area.fixed_pos(pos + Vec2::new(0.0, slide)) };
     area.show(ctx, |ui| {
-        egui::Frame::new().fill(c.tile).stroke(egui::Stroke::new(1.0, c.tile_border)).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
+        ui.set_opacity(t);
+        egui::Frame::new().fill(c.elevated).stroke(Stroke::new(1.0, c.tile_border)).corner_radius(10.0).inner_margin(8.0).show(ui, |ui| {
             ui.set_width(width);
             add(ui);
         });
     }).response.rect
 }
-
-fn pal_of(ctx: &egui::Context) -> crate::theme::Pal { crate::theme::pal(ctx.theme() == egui::Theme::Dark) }
 
 fn search_box(ui: &mut egui::Ui, q: &mut String) {
     let r = ui.add(egui::TextEdit::singleline(q).hint_text("Search").desired_width(f32::INFINITY));
@@ -53,89 +65,92 @@ fn search_box(ui: &mut egui::Ui, q: &mut String) {
 
 pub fn draw(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     app.refresh_apps();
+    draw_editor(app, ctx, pend);
     draw_popups(app, ctx, pend);
     draw_settings(app, ctx, pend);
-    draw_editor(app, ctx, pend);
+}
+
+fn app_icons(app: &mut App, ctx: &egui::Context, list: &[miclink_core::policy::AppInfo]) -> Vec<Option<TextureId>> {
+    list.iter().map(|a| app.icon(ctx, &a.path)).collect()
 }
 
 fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let Some(po) = app.popup else { return };
+    let active = app.apps_active.clone();
+    let running = app.apps_running.clone();
+    let active_icons = app_icons(app, ctx, &active);
+    let running_icons = app_icons(app, ctx, &running);
     let mut close = false;
     let rect = match po {
-        Popup::Channel(pos) => popup_area(ctx, "popup_channel", pos, 340.0, true, |ui| {
-            let q = &mut app.create_query;
-            search_box(ui, q);
+        Popup::Channel(pos) => popup_area(ctx, "popup_channel", pos, 360.0, true, |ui| {
+            search_box(ui, &mut app.create_query);
             let q = app.create_query.clone();
-            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 let mics: Vec<&String> = app.in_names.iter().filter(|n| !is_virtual(n) && matches(&q, n)).collect();
                 if !mics.is_empty() { section(ui, "Input devices"); }
-                for n in mics { if menu_row(ui, Glyph::Mic, n, None).clicked() { pend.new_device_channel = Some(n.clone()); close = true; } }
-                let apps: Vec<_> = app.apps_active.iter().filter(|a| matches(&q, &a.name)).collect();
+                for n in mics { if menu_row(ui, None, Glyph::Mic, n, None).clicked() { pend.new_device_channel = Some(n.clone()); close = true; } }
+                let apps: Vec<usize> = (0..active.len()).filter(|&i| matches(&q, &active[i].name)).collect();
                 if !apps.is_empty() { section(ui, "Active apps"); }
-                for a in apps {
-                    if menu_row(ui, Glyph::Apps, &a.name, None).clicked() {
-                        pend.jobs.push(Job::AddChannelCable { name: a.name.clone(), apps: vec![AppRef { exe: a.exe.clone(), name: a.name.clone() }], edit: false });
+                for i in apps {
+                    let a = &active[i];
+                    if menu_row(ui, active_icons[i], Glyph::Apps, &a.name, None).clicked() {
+                        pend.add_channel = Some((a.name.clone(), vec![AppRef { exe: a.exe.clone(), name: a.name.clone(), path: Some(a.path.clone()) }], false));
                         close = true;
                     }
                 }
                 let outs: Vec<&String> = app.out_names.iter().filter(|n| !is_virtual(n) && matches(&q, n)).collect();
                 if !outs.is_empty() { section(ui, "Playback devices (capture what plays on them)"); }
-                for n in outs { if menu_row(ui, Glyph::Monitor, n, None).clicked() { pend.new_loopback_channel = Some(n.clone()); close = true; } }
+                for n in outs { if menu_row(ui, None, Glyph::Monitor, n, None).clicked() { pend.new_loopback_channel = Some(n.clone()); close = true; } }
             });
             section(ui, "New");
-            if menu_row(ui, Glyph::Plus, "Add empty channel", None).clicked() {
-                pend.jobs.push(Job::AddChannelCable { name: "New channel".into(), apps: vec![], edit: true });
-                close = true;
-            }
+            if menu_row(ui, None, Glyph::Plus, "Add empty channel", None).clicked() { pend.add_channel = Some(("New channel".into(), vec![], true)); close = true; }
         }),
-        Popup::Output(pos) => popup_area(ctx, "popup_output", pos, 340.0, false, |ui| {
-            let q = &mut app.create_query;
-            search_box(ui, q);
+        Popup::Output(pos) => popup_area(ctx, "popup_output", pos, 360.0, false, |ui| {
+            search_box(ui, &mut app.create_query);
             let q = app.create_query.clone();
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 let outs: Vec<&String> = app.out_names.iter().filter(|n| !is_virtual(n) && matches(&q, n)).collect();
                 if !outs.is_empty() { section(ui, "Output devices"); }
-                for n in outs { if menu_row(ui, Glyph::Headphones, n, None).clicked() { pend.new_output_device = Some(n.clone()); close = true; } }
+                for n in outs { if menu_row(ui, None, Glyph::Headphones, n, None).clicked() { pend.new_output_device = Some(n.clone()); close = true; } }
             });
             section(ui, "New");
-            if menu_row(ui, Glyph::Plus, "Add empty output", None).clicked() {
-                pend.jobs.push(Job::AddOutputCable { name: "New output".into() });
-                close = true;
-            }
+            if menu_row(ui, None, Glyph::Plus, "Add empty output", None).clicked() { pend.add_output = Some("New output".into()); close = true; }
         }),
-        Popup::AddApp(pos) => popup_area(ctx, "popup_app", pos, 340.0, true, |ui| {
-            let q = &mut app.app_query;
-            search_box(ui, q);
+        Popup::AddApp(pos) => popup_area(ctx, "popup_app", pos, 360.0, true, |ui| {
+            search_box(ui, &mut app.app_query);
             let q = app.app_query.clone();
             let Some(Target::Channel(ci)) = app.edit_open else { close = true; return };
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                let sets: [(&str, Vec<_>); 2] = [
-                    ("Active apps", app.apps_active.iter().filter(|a| matches(&q, &a.name)).cloned().collect()),
-                    ("Running apps", app.apps_running.iter().filter(|a| matches(&q, &a.name)).cloned().collect()),
-                ];
-                for (title, list) in sets {
-                    if list.is_empty() { continue; }
+            let mut picked: Option<AppRef> = None;
+            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                for (title, list, icons) in [("Active apps", &active, &active_icons), ("Running apps", &running, &running_icons)] {
+                    let idx: Vec<usize> = (0..list.len()).filter(|&i| matches(&q, &list[i].name)).collect();
+                    if idx.is_empty() { continue; }
                     section(ui, title);
-                    for a in list {
-                        if menu_row(ui, Glyph::Apps, &a.name, None).clicked() {
-                            if let Some(ch) = app.cfg.channels.get_mut(ci) {
-                                if !ch.apps.iter().any(|x| x.exe == a.exe) { ch.apps.push(AppRef { exe: a.exe.clone(), name: a.name.clone() }); }
-                            }
-                            pend.router_dirty = true; pend.live = true; close = true;
-                        }
+                    for i in idx {
+                        if menu_row(ui, icons[i], Glyph::Apps, &list[i].name, None).clicked() { picked = Some(AppRef { exe: list[i].exe.clone(), name: list[i].name.clone(), path: Some(list[i].path.clone()) }); }
                     }
                 }
             });
+            if let Some(a) = picked {
+                if let Some(ch) = app.cfg.channels.get_mut(ci) { if !ch.apps.iter().any(|x| x.exe == a.exe) { ch.apps.push(a); } }
+                pend.router_dirty = true; pend.live = true; close = true;
+            }
         }),
     };
     let clicked_away = ctx.input(|i| i.pointer.primary_clicked()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !rect.contains(p));
-    if close || clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) { app.popup = None; }
+    if close || clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        for id in ["popup_channel", "popup_output", "popup_app"] { reset_appear(ctx, egui::Id::new(("popup_in", id))); }
+        app.popup = None;
+    }
 }
 
 fn draw_settings(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     if !app.settings_open { return; }
+    let c = pal_of(ctx);
+    let t = appear(ctx, egui::Id::new("settings_in"), 0.18);
     let mut open = true;
-    egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(340.0).show(ctx, |ui| {
+    egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(360.0).frame(dialog_frame(&c, t)).show(ctx, |ui| {
+        ui.set_opacity(t);
         if ui.checkbox(&mut app.autostart, "Start with Windows").changed() {
             let r = if app.autostart {
                 std::env::current_exe().map(|e| format!("\"{}\"", e.display())).map_err(Into::into).and_then(|c| autostart::enable(&c))
@@ -157,14 +172,14 @@ fn draw_settings(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
         });
         if let Some(e) = app.router.last_error() { caption(ui, format!("App routing: {e}")); }
     });
-    if !open { app.settings_open = false; }
+    if !open { app.settings_open = false; reset_appear(ctx, egui::Id::new("settings_in")); }
 }
 
 /// Source picker for plain input channels (microphones first, then playback devices captured as loopback).
 fn in_combo(ui: &mut egui::Ui, id: &str, kind: &mut SourceKind, dev: &mut Option<String>, ins: &[String], outs: &[String]) -> bool {
     let (bk, bd) = (*kind, dev.clone());
     let label = match (&*kind, &*dev) { (SourceKind::Capture, None) => "Default microphone".to_string(), (SourceKind::Capture, Some(d)) => d.clone(), (SourceKind::Loopback, None) => "Default playback".into(), (SourceKind::Loopback, Some(d)) => format!("Playback: {d}") };
-    egui::ComboBox::from_id_salt(id).width(320.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(380.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
         caption(ui, "Inputs");
         if ui.selectable_label(*kind == SourceKind::Capture && dev.is_none(), "Default microphone").clicked() { *kind = SourceKind::Capture; *dev = None; }
         for n in ins.iter().filter(|n| !is_virtual(n)) { if ui.selectable_label(*kind == SourceKind::Capture && dev.as_deref() == Some(n), n).clicked() { *kind = SourceKind::Capture; *dev = Some(n.clone()); } }
@@ -178,75 +193,152 @@ fn in_combo(ui: &mut egui::Ui, id: &str, kind: &mut SourceKind, dev: &mut Option
 fn out_combo(ui: &mut egui::Ui, id: &str, cur: &mut Option<String>, names: &[String]) -> bool {
     let before = cur.clone();
     let label = cur.clone().unwrap_or_else(|| "System default".into());
-    egui::ComboBox::from_id_salt(id).width(320.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(380.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
         ui.selectable_value(cur, None, "System default");
         for n in names.iter().filter(|n| !is_virtual(n)) { ui.selectable_value(cur, Some(n.clone()), n); }
     });
     *cur != before
 }
 
-fn drag(ui: &mut egui::Ui, label: &str, v: &mut f32, r: std::ops::RangeInclusive<f32>) -> bool {
-    let mut ch = false;
-    ui.horizontal(|ui| { ui.label(label); ch = ui.add(egui::DragValue::new(v).range(r).speed(0.1)).drag_stopped(); });
-    ch
+/// Underlined tab bar; the underline fades between tabs.
+fn tabs(ui: &mut egui::Ui, current: &mut usize, labels: &[&str]) {
+    let c = p(ui);
+    for (i, l) in labels.iter().enumerate() {
+        let g = ui.painter().layout_no_wrap(l.to_string(), egui::FontId::proportional(14.0), c.text);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 28.0, 34.0), Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() { *current = i; }
+        let t = ease(ui.ctx(), resp.id.with("sel"), *current == i, 0.18);
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, l, egui::FontId::proportional(14.0), lerp_color(c.muted, c.text, t));
+        let w = (rect.width() - 20.0) * t;
+        ui.painter().rect_filled(Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 2.0), Vec2::new(w, 2.0)), 1.0, c.accent);
+    }
 }
 
-/// Effects list (live: no engine restart).
-fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, engine: Option<&EngineHandle>, t: Target, id: &str, plugins: &[miclink_core::vst3::PluginEntry], pend: &mut Pending, err: &mut Option<String>) {
+fn card_frame(c: &Pal) -> egui::Frame { egui::Frame::new().fill(c.card).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 10)) }
+
+/// Colour chip button used to add an effect.
+fn chip(ui: &mut egui::Ui, label: &str, col: Color32) -> egui::Response {
+    let c = p(ui);
+    let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), c.text);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 38.0, 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
+    ui.painter().rect_filled(rect, 15.0, lerp_color(c.card, c.tile_hover, hv));
+    ui.painter().rect_stroke(rect, 15.0, Stroke::new(1.0, col.gamma_multiply(0.35 + 0.45 * hv)), egui::StrokeKind::Inside);
+    ui.painter().circle_filled(rect.left_center() + Vec2::new(14.0, 0.0), 4.0, col);
+    ui.painter().text(rect.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), c.text);
+    resp
+}
+
+fn fx_kind(e: &FxCfg) -> (&'static str, String) {
+    match e {
+        FxCfg::Gain { .. } => ("gain", "Gain".into()),
+        FxCfg::Eq { .. } => ("eq", "Equalizer".into()),
+        FxCfg::Gate { .. } => ("gate", "Noise gate".into()),
+        FxCfg::Compressor { .. } => ("comp", "Compressor".into()),
+        FxCfg::Vst3 { path, .. } => ("vst", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned()),
+    }
+}
+
+/// EQ response plot: log frequency axis 20 Hz - 20 kHz, +-18 dB.
+fn eq_plot(ui: &mut egui::Ui, bands: &[BandCfg], col: Color32) {
+    let c = p(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), Sense::hover());
+    ui.painter().rect_filled(rect, 6.0, c.elevated);
+    let fx = |f: f32| rect.left() + (f / 20.0).ln() / (1000.0f32).ln() * rect.width();
+    let dy = |db: f32| rect.center().y - db.clamp(-18.0, 18.0) / 18.0 * (rect.height() / 2.0 - 8.0);
+    for f in [100.0, 1000.0, 10000.0] { ui.painter().vline(fx(f), rect.y_range(), Stroke::new(1.0, c.tile_border)); }
+    for db in [-12.0, 0.0, 12.0] { ui.painter().hline(rect.x_range(), dy(db), Stroke::new(1.0, if db == 0.0 { c.muted.gamma_multiply(0.5) } else { c.tile_border })); }
+    let pts: Vec<Pos2> = (0..=120).map(|i| { let f = 20.0 * (1000.0f32).powf(i as f32 / 120.0); Pos2::new(fx(f), dy(miclink_core::dsp::eq_response_db(bands, 48000.0, f))) }).collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, col)));
+    for b in bands {
+        let y = dy(miclink_core::dsp::eq_response_db(std::slice::from_ref(b), 48000.0, b.freq) + 0.0);
+        let _ = y;
+        ui.painter().circle_filled(Pos2::new(fx(b.freq.clamp(20.0, 20000.0)), dy(miclink_core::dsp::eq_response_db(bands, 48000.0, b.freq))), 4.5, col);
+    }
+    for (f, l) in [(100.0, "100"), (1000.0, "1k"), (10000.0, "10k")] { ui.painter().text(Pos2::new(fx(f) + 3.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, l, egui::FontId::proportional(10.0), c.muted); }
+}
+
+/// Effects list (live: no engine restart). Each effect is a card with its own hue.
+fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, engine: Option<&EngineHandle>, t: Target, id: &str, plugins: &[miclink_core::vst3::PluginEntry], dark: bool, pend: &mut Pending, err: &mut Option<String>) {
+    let c = p(ui);
     let kind = kind_of(t);
     let mut remove = None;
     if fx.is_empty() { caption(ui, "No effects yet. Add one below."); }
     for (i, e) in fx.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            let name = match e {
-                FxCfg::Gain { .. } => "Gain".to_string(), FxCfg::Eq { .. } => "EQ".into(), FxCfg::Gate { .. } => "Gate".into(), FxCfg::Compressor { .. } => "Compressor".into(),
-                FxCfg::Vst3 { path, .. } => format!("VST3 · {}", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy()),
-            };
-            ui.label(RichText::new(name).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if glyph_button(ui, Glyph::Trash, None, "Remove effect").clicked() { remove = Some(i); }
-                if matches!(e, FxCfg::Vst3 { .. }) && ui.small_button("Open editor").clicked() { pend.plugin_editor = Some((t, i)); }
-            });
-        });
+        let (k, name) = fx_kind(e);
+        let col = fx_color(k, dark);
+        let appear_t = appear(ui.ctx(), egui::Id::new(("fxcard", id, i, k)), 0.22);
         let mut ch = false;
-        match e {
-            FxCfg::Gain { db } => { ch |= drag(ui, "Gain (dB)", db, -60.0..=24.0); }
-            FxCfg::Gate { threshold_db, release_ms } => { ch |= drag(ui, "Threshold (dB)", threshold_db, -90.0..=0.0); ch |= drag(ui, "Release (ms)", release_ms, 10.0..=1000.0); }
-            FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
-                ch |= drag(ui, "Threshold (dB)", threshold_db, -60.0..=0.0); ch |= drag(ui, "Ratio", ratio, 1.0..=20.0);
-                ch |= drag(ui, "Attack (ms)", attack_ms, 0.1..=200.0); ch |= drag(ui, "Release (ms)", release_ms, 10.0..=1000.0); ch |= drag(ui, "Makeup (dB)", makeup_db, 0.0..=24.0);
-            }
-            FxCfg::Eq { bands } => {
-                for (bi, b) in bands.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt(("band", i, bi)).selected_text(format!("{:?}", b.kind)).width(96.0).show_ui(ui, |ui| {
-                            for k in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf, BandKind::HighPass, BandKind::LowPass] { ch |= ui.selectable_value(&mut b.kind, k, format!("{k:?}")).changed(); }
-                        });
-                        ch |= ui.add(egui::DragValue::new(&mut b.freq).range(20.0..=20000.0).suffix(" Hz").speed(5.0)).drag_stopped();
-                        ch |= ui.add(egui::DragValue::new(&mut b.gain_db).range(-18.0..=18.0).suffix(" dB").speed(0.1)).drag_stopped();
-                        ch |= ui.add(egui::DragValue::new(&mut b.q).range(0.2..=10.0).prefix("Q ").speed(0.02)).drag_stopped();
+        ui.scope(|ui| {
+            ui.set_opacity(appear_t);
+            let r = card_frame(&c).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.0, col);
+                    ui.label(RichText::new(name).strong().size(14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if glyph_button(ui, Glyph::Trash, None, "Remove effect").clicked() { remove = Some(i); }
+                        if matches!(e, FxCfg::Vst3 { .. }) && ui.button("Open editor").clicked() { pend.plugin_editor = Some((t, i)); }
                     });
+                });
+                ui.add_space(4.0);
+                match e {
+                    FxCfg::Gain { db } => { ch |= param_slider(ui, "Gain", db, -60.0, 24.0, "dB", col, false); }
+                    FxCfg::Gate { threshold_db, release_ms } => {
+                        ch |= param_slider(ui, "Threshold", threshold_db, -90.0, 0.0, "dB", col, false);
+                        ch |= param_slider(ui, "Release", release_ms, 10.0, 1000.0, "ms", col, true);
+                    }
+                    FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
+                        ch |= param_slider(ui, "Threshold", threshold_db, -60.0, 0.0, "dB", col, false);
+                        ch |= param_slider(ui, "Ratio", ratio, 1.0, 20.0, ":1", col, false);
+                        ch |= param_slider(ui, "Attack", attack_ms, 0.1, 200.0, "ms", col, true);
+                        ch |= param_slider(ui, "Release", release_ms, 10.0, 1000.0, "ms", col, true);
+                        ch |= param_slider(ui, "Makeup gain", makeup_db, 0.0, 24.0, "dB", col, false);
+                    }
+                    FxCfg::Eq { bands } => {
+                        eq_plot(ui, bands, col);
+                        let mut rm_band = None;
+                        for (bi, b) in bands.iter_mut().enumerate() {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                caption(ui, format!("Band {}", bi + 1));
+                                egui::ComboBox::from_id_salt(("band", id, i, bi)).selected_text(format!("{:?}", b.kind)).width(110.0).show_ui(ui, |ui| {
+                                    for k in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf, BandKind::HighPass, BandKind::LowPass] { ch |= ui.selectable_value(&mut b.kind, k, format!("{k:?}")).changed(); }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if glyph_button(ui, Glyph::Close, None, "Remove band").clicked() { rm_band = Some(bi); } });
+                            });
+                            ch |= param_slider(ui, "Frequency", &mut b.freq, 20.0, 20000.0, "Hz", col, true);
+                            if matches!(b.kind, BandKind::Peak | BandKind::LowShelf | BandKind::HighShelf) { ch |= param_slider(ui, "Gain", &mut b.gain_db, -18.0, 18.0, "dB", col, false); }
+                            ch |= param_slider(ui, "Q", &mut b.q, 0.2, 10.0, "", col, false);
+                        }
+                        if let Some(bi) = rm_band { bands.remove(bi); ch = true; }
+                        if ui.button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
+                    }
+                    FxCfg::Vst3 { .. } => { caption(ui, "Plugin controls are in its own window."); }
                 }
-                if ui.small_button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
-            }
-            FxCfg::Vst3 { .. } => {}
-        }
+            });
+            let _ = r;
+        });
         if ch { if let Some(h) = engine { if let Err(x) = h.fx_replace(kind, id, i, e) { *err = Some(x.to_string()); } } pend.live = true; }
-        ui.separator();
+        ui.add_space(4.0);
     }
     if let Some(i) = remove {
         fx.remove(i);
         if let Some(h) = engine { let _ = h.fx_remove(kind, id, i); }
         pend.live = true;
     }
+    section(ui, "Add effect");
     let mut add: Option<FxCfg> = None;
     ui.horizontal_wrapped(|ui| {
-        caption(ui, "Add");
-        if ui.button("EQ").clicked() { add = Some(FxCfg::Eq { bands: vec![BandCfg { kind: BandKind::HighPass, freq: 80.0, gain_db: 0.0, q: 0.707 }, BandCfg { kind: BandKind::Peak, freq: 3000.0, gain_db: 3.0, q: 1.0 }] }); }
-        if ui.button("Gate").clicked() { add = Some(FxCfg::Gate { threshold_db: -50.0, release_ms: 150.0 }); }
-        if ui.button("Compressor").clicked() { add = Some(FxCfg::Compressor { threshold_db: -18.0, ratio: 3.0, attack_ms: 10.0, release_ms: 120.0, makeup_db: 3.0 }); }
-        if ui.button("Gain").clicked() { add = Some(FxCfg::Gain { db: 0.0 }); }
-        ui.menu_button("VST3 plugin", |ui| {
+        if chip(ui, "Equalizer", fx_color("eq", dark)).clicked() { add = Some(FxCfg::Eq { bands: vec![BandCfg { kind: BandKind::HighPass, freq: 80.0, gain_db: 0.0, q: 0.707 }, BandCfg { kind: BandKind::Peak, freq: 3000.0, gain_db: 3.0, q: 1.0 }] }); }
+        if chip(ui, "Noise gate", fx_color("gate", dark)).clicked() { add = Some(FxCfg::Gate { threshold_db: -50.0, release_ms: 150.0 }); }
+        if chip(ui, "Compressor", fx_color("comp", dark)).clicked() { add = Some(FxCfg::Compressor { threshold_db: -18.0, ratio: 3.0, attack_ms: 10.0, release_ms: 120.0, makeup_db: 3.0 }); }
+        if chip(ui, "Gain", fx_color("gain", dark)).clicked() { add = Some(FxCfg::Gain { db: 0.0 }); }
+        let vst = chip(ui, "VST3 plugin", fx_color("vst", dark));
+        egui::Popup::menu(&vst).show(|ui| {
+            ui.set_min_width(260.0);
             if plugins.is_empty() { ui.label("No .vst3 plugins found in Common Files/VST3"); }
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 for pl in plugins { if ui.button(&pl.name).clicked() { add = Some(FxCfg::Vst3 { path: pl.path.to_string_lossy().into_owned(), state: None }); ui.close(); } }
@@ -264,67 +356,125 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     if !valid { app.edit_open = None; return; }
     let c = pal_of(ctx);
     let dark = ctx.theme() == egui::Theme::Dark;
-    let mut close = false;
+    let key = match t { Target::Channel(i) => ("ch", i), Target::Mix(i) => ("mx", i) };
+    let anim_id = egui::Id::new(("editor_in", key));
+    let t_in = appear(ctx, anim_id, 0.2);
+
+    // dimmed backdrop: the matrix behind no longer competes with the dialog; clicking it closes
+    let screen = ctx.content_rect();
+    let scrim = egui::Area::new(egui::Id::new("scrim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+        ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(((if dark { 150.0 } else { 90.0 }) * t_in) as u8));
+        resp
+    }).inner;
+
+    let strip_level = match t { Target::Channel(i) => *app.peaks.get(&format!("channel:{}", app.cfg.channels[i].id)).unwrap_or(&-90.0), Target::Mix(i) => *app.peaks.get(&format!("mix:{}", app.cfg.mixes[i].id)).unwrap_or(&-90.0) };
+    let apps_list: Vec<AppRef> = match t { Target::Channel(i) => app.cfg.channels[i].apps.clone(), _ => vec![] };
+    let icon_ids: Vec<Option<TextureId>> = apps_list.iter().map(|a| a.path.clone().and_then(|p| app.icon(ctx, &p))).collect();
+    let running: Vec<String> = app.apps_active.iter().chain(app.apps_running.iter()).map(|a| a.exe.clone()).collect();
+    let pending_strip = match t { Target::Channel(i) => app.cfg.channels[i].pending, Target::Mix(i) => app.cfg.mixes[i].pending };
+
+    let mut close = scrim.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none();
     let mut remove = false;
-    let mut add_app_at: Option<egui::Pos2> = None;
+    let mut add_app_at: Option<Pos2> = None;
     let mut err: Option<String> = None;
     let mut route_dirty = false;
-    let App { cfg, engine, plugins, in_names, out_names, apps_active, apps_running, edit_tab, .. } = &mut *app;
-    let is_category = matches!(t, Target::Channel(i) if cfg.channels[i].cable.is_some());
+    let App { cfg, engine, plugins, in_names, out_names, edit_tab, .. } = &mut *app;
+    let is_category = matches!(t, Target::Channel(i) if cfg.channels[i].cable.is_some() || cfg.channels[i].pending);
     let first_tab = match t { Target::Channel(_) if is_category => "Apps", Target::Channel(_) => "Source", Target::Mix(_) => "Device" };
-    let (hue, glyph) = match t {
-        Target::Channel(i) => (tile_hue(i, dark), if is_category { Glyph::Apps } else if cfg.channels[i].kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic }),
-        Target::Mix(i) => (c.text, if cfg.mixes[i].cable.is_some() { Glyph::Apps } else { Glyph::Headphones }),
+    let (hue, glyph, kind_text) = match t {
+        Target::Channel(i) => (tile_hue(i, dark), if is_category { Glyph::Apps } else if cfg.channels[i].kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic }, if is_category { "Category" } else { "Input" }),
+        Target::Mix(i) => (c.text, if cfg.mixes[i].cable.is_some() { Glyph::Apps } else { Glyph::Headphones }, if cfg.mixes[i].cable.is_some() { "Virtual output" } else { "Output" }),
     };
     let ink = if matches!(t, Target::Mix(_)) { c.bg } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
-    egui::Window::new("editor").title_bar(false).resizable(false).collapsible(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size([780.0, 460.0]).show(ctx, |ui| {
+    let first_icon = icon_ids.first().copied().flatten();
+
+    egui::Window::new("editor").title_bar(false).resizable(false).collapsible(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, (1.0 - t_in) * 14.0]).fixed_size([860.0, 520.0]).frame(dialog_frame(&c, t_in)).show(ctx, |ui| {
+        ui.set_opacity(t_in);
         ui.horizontal_top(|ui| {
-            // ---- left: name, big icon, remove
-            ui.allocate_ui_with_layout(Vec2::new(300.0, 428.0), Layout::top_down(Align::Min), |ui| {
+            // ================= left: identity
+            ui.allocate_ui_with_layout(Vec2::new(300.0, 480.0), Layout::top_down(Align::Min), |ui| {
                 let name = match t { Target::Channel(i) => &mut cfg.channels[i].name, Target::Mix(i) => &mut cfg.mixes[i].name };
-                if ui.add(egui::TextEdit::singleline(name).desired_width(300.0).font(egui::TextStyle::Button)).changed() { pend.live = true; }
-                ui.add_space(24.0);
-                ui.vertical_centered(|ui| { icon_tile(ui, 168.0, hue, glyph, ink.gamma_multiply(0.55)); });
+                if ui.add(egui::TextEdit::singleline(name).desired_width(300.0).font(egui::FontId::proportional(16.0)).margin(egui::Margin::symmetric(12, 8))).changed() { pend.live = true; }
+                caption(ui, kind_text);
+                ui.add_space(14.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(300.0, 176.0), Sense::hover());
+                let tile_r = Rect::from_center_size(rect.center(), Vec2::splat(168.0));
+                match first_icon {
+                    Some(tex) => {
+                        ui.painter().rect_filled(tile_r, 28.0, c.card);
+                        paint_texture(ui.painter(), tex, Rect::from_center_size(tile_r.center(), Vec2::splat(104.0)));
+                    }
+                    None => { ui.painter().rect_filled(tile_r, 28.0, hue); crate::theme::glyph_scaled(ui, tile_r.center(), glyph, ink.gamma_multiply(0.6), 5.0); }
+                }
+                if pending_strip { spinner(ui, tile_r.right_top() + Vec2::new(-16.0, 16.0), 8.0, c.text); }
+                ui.add_space(16.0);
+                caption(ui, "Level");
+                ui.horizontal(|ui| {
+                    level_bar(ui, strip_level, 226.0, 8.0);
+                    ui.label(RichText::new(if strip_level <= -89.0 { "-inf".to_string() } else { format!("{strip_level:.0} dB") }).size(12.0).monospace().color(c.muted));
+                });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    let b = ui.add(egui::Button::new(RichText::new("   Remove").color(c.danger)).fill(c.danger_tile));
-                    glyph_at(ui, b.rect.left_center() + Vec2::new(14.0, 0.0), Glyph::Trash, c.danger);
+                    let b = ui.add(egui::Button::new(RichText::new("     Remove").color(c.danger)).fill(c.danger_tile).min_size(Vec2::new(120.0, 34.0)));
+                    glyph_at(ui, b.rect.left_center() + Vec2::new(20.0, 0.0), Glyph::Trash, c.danger);
                     if b.clicked() { remove = true; }
                 });
             });
-            ui.add_space(12.0);
-            // ---- right: tabs
-            ui.allocate_ui_with_layout(Vec2::new(440.0, 428.0), Layout::top_down(Align::Min), |ui| {
+            ui.add_space(16.0);
+            // ================= right: tabs
+            ui.allocate_ui_with_layout(Vec2::new(480.0, 480.0), Layout::top_down(Align::Min), |ui| {
                 ui.horizontal(|ui| {
-                    ui.selectable_value(edit_tab, 0usize, first_tab);
-                    ui.selectable_value(edit_tab, 1usize, "Audio effects");
+                    tabs(ui, edit_tab, &[first_tab, "Audio effects"]);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| { if glyph_button(ui, Glyph::Close, None, "Close").clicked() { close = true; } });
                 });
-                ui.separator();
+                let y = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, c.tile_border));
+                ui.add_space(8.0);
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if *edit_tab == 1 {
                         let (id, fx) = match t { Target::Channel(i) => (cfg.channels[i].id.clone(), &mut cfg.channels[i].fx), Target::Mix(i) => (cfg.mixes[i].id.clone(), &mut cfg.mixes[i].fx) };
-                        fx_tab(ui, fx, engine.as_ref(), t, &id, plugins, pend, &mut err);
+                        fx_tab(ui, fx, engine.as_ref(), t, &id, plugins, dark, pend, &mut err);
                         return;
                     }
                     match t {
                         Target::Channel(i) if is_category => {
+                            if pending_strip {
+                                card_frame(&c).show(ui, |ui| ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                    spinner(ui, r.center(), 8.0, c.accent);
+                                    ui.label("Creating the virtual cable… you can add apps meanwhile.");
+                                }));
+                                ui.add_space(6.0);
+                            }
                             let ch = &mut cfg.channels[i];
-                            if ch.apps.is_empty() { caption(ui, "No apps yet. Add apps and their sound plays in this channel."); }
+                            if ch.apps.is_empty() && !pending_strip { caption(ui, "No apps yet. Add apps and their sound plays in this channel."); }
                             let mut rm = None;
                             for (ai, a) in ch.apps.iter().enumerate() {
-                                let running = apps_active.iter().chain(apps_running.iter()).any(|x| x.exe == a.exe);
-                                ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                                    glyph_at(ui, r.center(), Glyph::Apps, c.muted);
-                                    ui.label(RichText::new(&a.name).size(14.0));
-                                    if !running { caption(ui, "(Unavailable)"); }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if glyph_button(ui, Glyph::Trash, None, "Remove app").clicked() { rm = Some(ai); } });
+                                let alive = running.contains(&a.exe);
+                                let appear_t = appear(ui.ctx(), egui::Id::new(("approw", i, &a.exe)), 0.2);
+                                ui.scope(|ui| {
+                                    ui.set_opacity(appear_t);
+                                    card_frame(&c).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                                            match icon_ids.get(ai).copied().flatten() { Some(tex) => paint_texture(ui.painter(), tex, r), None => { ui.painter().rect_filled(r, 8.0, c.tile_hover); glyph_at(ui, r.center(), Glyph::Apps, c.muted); } }
+                                            ui.add_space(4.0);
+                                            ui.label(RichText::new(&a.name).size(14.0));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if glyph_button(ui, Glyph::Trash, None, "Remove app").clicked() { rm = Some(ai); }
+                                                ui.label(RichText::new(if alive { "Running" } else { "Not running" }).size(12.0).color(if alive { c.ok } else { c.muted }));
+                                            });
+                                        });
+                                    });
                                 });
+                                ui.add_space(2.0);
                             }
                             if let Some(ai) = rm { ch.apps.remove(ai); route_dirty = true; pend.live = true; }
-                            ui.add_space(8.0);
-                            let b = ui.add_sized([ui.available_width(), 36.0], egui::Button::new("      Add app"));
-                            glyph_at(ui, b.rect.center() - Vec2::new(34.0, 0.0), Glyph::Plus, c.text);
+                            ui.add_space(6.0);
+                            let b = ui.add_sized([ui.available_width(), 40.0], egui::Button::new("      Add app"));
+                            glyph_at(ui, b.rect.center() - Vec2::new(36.0, 0.0), Glyph::Plus, c.accent);
                             if b.clicked() { add_app_at = Some(b.rect.left_top() + Vec2::new(0.0, -6.0)); }
                         }
                         Target::Channel(i) => {
@@ -336,6 +486,12 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                             let m = &mut cfg.mixes[i];
                             if let Some(cb) = &m.cable {
                                 caption(ui, format!("Virtual output. Apps such as OBS or Discord can record from \"Microphone ({})\".", cb.name));
+                            } else if m.pending {
+                                card_frame(&c).show(ui, |ui| ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                    spinner(ui, r.center(), 8.0, c.accent);
+                                    ui.label("Creating the virtual cable…");
+                                }));
                             } else {
                                 caption(ui, "Plays on");
                                 if out_combo(ui, "edit_out", &mut m.device, out_names) { pend.structural = true; }
@@ -349,6 +505,6 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     if err.is_some() { app.error = err; }
     if route_dirty { pend.router_dirty = true; }
     if let Some(pos) = add_app_at { pend.popup = Some(Popup::AddApp(pos)); }
-    if remove { pend.remove = Some(t); }
-    else if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none() { app.edit_open = None; pend.live = true; }
+    if remove { pend.remove = Some(t); reset_appear(ctx, anim_id); }
+    else if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
 }

@@ -51,6 +51,7 @@ pub fn recording_name(cable: &str) -> String { format!("Microphone ({cable})") }
 pub fn add(name: &str) -> anyhow::Result<Cable> {
     let name = clean_name(name);
     anyhow::ensure!(!name.is_empty(), "cable name is empty");
+    let _quiet = crate::quiet::silence();
     let before = crate::policy::save_defaults();
     let reply = call(serde_json::json!({"op": "add", "name": name}))?;
     let cable = parse(&reply).into_iter().find(|c| c.name == name).ok_or_else(|| anyhow::anyhow!("the service did not create '{name}'"))?;
@@ -65,9 +66,11 @@ pub fn add(name: &str) -> anyhow::Result<Cable> {
 }
 
 pub fn remove(serial: &str) -> anyhow::Result<()> {
+    let _quiet = crate::quiet::silence();
     let before = crate::policy::save_defaults();
     call(serde_json::json!({"op": "remove", "serial": serial}))?;
     let _ = crate::policy::restore_defaults(&before);
+    std::thread::sleep(std::time::Duration::from_millis(1500)); // keep the chimes off until Windows has finished
     Ok(())
 }
 

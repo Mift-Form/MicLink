@@ -15,6 +15,8 @@ pub struct Pal {
     pub accent: Color32,
     pub danger: Color32,
     pub danger_tile: Color32,
+    pub elevated: Color32,
+    pub card: Color32,
     pub ok: Color32,
     pub warn: Color32,
     pub track: Color32,
@@ -32,13 +34,13 @@ pub fn pal(dark: bool) -> Pal {
     let mut p = if dark {
         Pal { bg: rgb(0x23, 0x23, 0x23), sidebar: rgb(0x1C, 0x1C, 0x1C), tile: rgb(0x2D, 0x2D, 0x2D), tile_hover: rgb(0x36, 0x36, 0x36), tile_border: rgb(0x2D, 0x2D, 0x2D),
               text: rgb(0xF2, 0xF2, 0xF2), muted: rgb(0xA0, 0xA0, 0xA0), accent: rgb(0x7B, 0xA6, 0xFF),
-              danger: rgb(0xFF, 0x6B, 0x62), danger_tile: rgb(0x4A, 0x22, 0x22), ok: rgb(0x4C, 0xD0, 0x7A), warn: rgb(0xE3, 0xB3, 0x41),
+              danger: rgb(0xFF, 0x6B, 0x62), danger_tile: rgb(0x4A, 0x22, 0x22), elevated: rgb(0x1F, 0x1F, 0x1F), card: rgb(0x2B, 0x2B, 0x2B), ok: rgb(0x4C, 0xD0, 0x7A), warn: rgb(0xE3, 0xB3, 0x41),
               track: rgb(0x45, 0x45, 0x45), track_fill: rgb(0x5E, 0x5E, 0x5E), thumb: rgb(0xB0, 0xB0, 0xB0),
               surface: rgb(0x2D, 0x2D, 0x2D), raised: rgb(0x38, 0x38, 0x38), border: rgb(0x3D, 0x3D, 0x3D) }
     } else {
         Pal { bg: rgb(0xF3, 0xF3, 0xF3), sidebar: rgb(0xEA, 0xEA, 0xEA), tile: rgb(0xFF, 0xFF, 0xFF), tile_hover: rgb(0xF7, 0xF7, 0xF7), tile_border: rgb(0xE2, 0xE2, 0xE2),
               text: rgb(0x16, 0x16, 0x16), muted: rgb(0x5C, 0x5C, 0x5C), accent: rgb(0x2B, 0x5B, 0xD7),
-              danger: rgb(0xC4, 0x30, 0x2B), danger_tile: rgb(0xF9, 0xDD, 0xDA), ok: rgb(0x1B, 0x8A, 0x4C), warn: rgb(0xA8, 0x74, 0x0B),
+              danger: rgb(0xC4, 0x30, 0x2B), danger_tile: rgb(0xF9, 0xDD, 0xDA), elevated: rgb(0xFF, 0xFF, 0xFF), card: rgb(0xF2, 0xF2, 0xF2), ok: rgb(0x1B, 0x8A, 0x4C), warn: rgb(0xA8, 0x74, 0x0B),
               track: rgb(0xD4, 0xD4, 0xD4), track_fill: rgb(0xA8, 0xA8, 0xA8), thumb: rgb(0x6A, 0x6A, 0x6A),
               surface: rgb(0xFF, 0xFF, 0xFF), raised: rgb(0xEE, 0xEE, 0xEE), border: rgb(0xDD, 0xDD, 0xDD) }
     };
@@ -205,7 +207,8 @@ pub fn glyph_button(ui: &mut egui::Ui, g: Glyph, tint: Option<Color32>, tip: &st
     let c = p(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
-    if resp.hovered() { ui.painter().rect_filled(rect, 4.0, c.tile_hover); }
+    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
+    ui.painter().rect_filled(rect, 4.0, c.tile_hover.gamma_multiply(hv));
     if resp.has_focus() { ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside); }
     paint_glyph(ui.painter(), rect.center(), g, tint.unwrap_or(c.text), 1.0);
     resp
@@ -232,7 +235,8 @@ pub fn tile<R>(ui: &mut egui::Ui, size: Vec2, fill: Color32, id: egui::Id, inner
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let hovered = ui.rect_contains_pointer(rect);
     let bg = ui.interact(rect, id, Sense::click());
-    let fill = if bg.hovered() && fill == c.tile { c.tile_hover } else { fill };
+    let hv = ease(ui.ctx(), id.with("hov"), bg.hovered() && fill == c.tile, 0.14);
+    let fill = if fill == c.tile { lerp_color(c.tile, c.tile_hover, hv) } else { fill };
     ui.painter().rect_filled(rect, 4.0, fill);
     ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside);
     let inner_rect = rect.shrink2(Vec2::new(10.0, 0.0));
@@ -272,7 +276,8 @@ pub fn fader(ui: &mut egui::Ui, v: &mut f32, width: f32) -> bool {
     let mut fill = track;
     fill.set_right(tx);
     if *v > 0.001 { ui.painter().rect_filled(fill, 4.0, c.track_fill); }
-    ui.painter().circle_filled(Pos2::new(tx, cy), 6.5, c.thumb);
+    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered() || resp.dragged(), 0.12);
+    ui.painter().circle_filled(Pos2::new(tx, cy), 6.5 + 1.5 * hv, c.thumb);
     if resp.has_focus() { ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Outside); }
     if resp.hovered() || resp.dragged() { resp.on_hover_text(db_text(*v)); }
     changed
@@ -296,4 +301,113 @@ pub fn glyph_at(ui: &egui::Ui, center: Pos2, g: Glyph, col: Color32) { paint_gly
 /// Left-aligned, truncating label in a fixed box.
 pub fn left_label(ui: &mut egui::Ui, w: f32, h: f32, text: egui::RichText) -> egui::Response {
     ui.allocate_ui_with_layout(Vec2::new(w, h), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(text).truncate().sense(Sense::click()))).inner
+}
+
+// ================================================================= motion
+/// 0 -> 1 over `secs` since the first time this id was seen (for entrance animations). Keeps repainting while running.
+pub fn appear(ctx: &egui::Context, id: egui::Id, secs: f32) -> f32 {
+    let t0 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, std::time::Instant::now));
+    let t = (t0.elapsed().as_secs_f32() / secs).clamp(0.0, 1.0);
+    if t < 1.0 { ctx.request_repaint(); }
+    1.0 - (1.0 - t).powi(3) // ease-out
+}
+
+/// Forget an `appear` id so the animation plays again next time.
+pub fn reset_appear(ctx: &egui::Context, id: egui::Id) { ctx.data_mut(|d| d.remove::<std::time::Instant>(id)); }
+
+/// Smooth 0..1 follower of a bool (hover, selection...).
+pub fn ease(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 { ctx.animate_bool_with_time(id, on, secs) }
+
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+/// Rotating arc for "working" states.
+pub fn spinner(ui: &egui::Ui, center: Pos2, radius: f32, col: Color32) {
+    let t = ui.input(|i| i.time) as f32;
+    let a0 = t * 5.0;
+    let pts: Vec<Pos2> = (0..=18).map(|i| { let a = a0 + i as f32 * 0.22; Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()) }).collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, col)));
+    ui.ctx().request_repaint();
+}
+
+/// Effect colours: each kind has its own hue so a chain reads at a glance.
+pub fn fx_color(kind: &str, dark: bool) -> Color32 {
+    let (d, l) = match kind {
+        "eq" => ((0x6E, 0xA8, 0xFF), (0x2B, 0x5B, 0xD7)),
+        "gate" => ((0x5C, 0xD0, 0x8A), (0x1B, 0x8A, 0x4C)),
+        "comp" => ((0xF0, 0xB4, 0x4A), (0xB0, 0x72, 0x0B)),
+        "gain" => ((0xC4, 0xC4, 0xC4), (0x55, 0x55, 0x55)),
+        _ => ((0xB4, 0x8C, 0xFF), (0x6B, 0x45, 0xC9)), // plugin
+    };
+    let (r, g, b) = if dark { d } else { l };
+    Color32::from_rgb(r, g, b)
+}
+
+/// Labelled parameter slider: `label  ───●───  value unit`. Returns true while the value changes.
+pub fn param_slider(ui: &mut egui::Ui, label: &str, v: &mut f32, min: f32, max: f32, unit: &str, color: Color32, log: bool) -> bool {
+    let c = p(ui);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(96.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.label(egui::RichText::new(label).size(13.0).color(c.muted)); });
+        let w = (ui.available_width() - 84.0).max(60.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click_and_drag());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let (x0, x1) = (rect.left() + 7.0, rect.right() - 7.0);
+        let to_t = |x: f32| ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let from_t = |t: f32| if log { (min.ln() + t * (max.ln() - min.ln())).exp() } else { min + t * (max - min) };
+        let cur_t = if log { ((*v).max(min).ln() - min.ln()) / (max.ln() - min.ln()) } else { (*v - min) / (max - min) };
+        if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() { let n = from_t(to_t(pos.x)); if (n - *v).abs() > 1e-6 { *v = n; changed = true; } }
+        }
+        if resp.double_clicked() { /* keep: no default known here */ }
+        let hover = ease(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.dragged(), 0.12);
+        let cy = rect.center().y;
+        let track = Rect::from_min_max(Pos2::new(rect.left(), cy - 3.0), Pos2::new(rect.right(), cy + 3.0));
+        ui.painter().rect_filled(track, 3.0, c.track);
+        let tx = x0 + (x1 - x0) * cur_t.clamp(0.0, 1.0);
+        let mut fill = track;
+        fill.set_right(tx);
+        ui.painter().rect_filled(fill, 3.0, color);
+        ui.painter().circle_filled(Pos2::new(tx, cy), 6.0 + 2.0 * hover, c.text);
+        ui.painter().circle_stroke(Pos2::new(tx, cy), 6.0 + 2.0 * hover, Stroke::new(2.0, color));
+        let txt = if unit.is_empty() { format!("{:.2}", *v) } else if unit == "Hz" && *v >= 1000.0 { format!("{:.1} kHz", *v / 1000.0) } else if unit == "ms" || unit == "Hz" || unit == ":1" { format!("{:.0} {unit}", *v) } else { format!("{:+.1} {unit}", *v) };
+        ui.allocate_ui_with_layout(Vec2::new(76.0, 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new(txt).size(13.0).monospace()); });
+    });
+    changed
+}
+
+/// Horizontal level meter with a dB readout, flat colours.
+pub fn level_bar(ui: &mut egui::Ui, db: f32, width: f32, height: f32) {
+    let c = p(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    ui.painter().rect_filled(rect, height / 2.0, c.track);
+    let f = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let col = if db > -3.0 { c.danger } else if db > -12.0 { c.warn } else { c.ok };
+    let mut r = rect;
+    r.set_width((rect.width() * f).max(if f > 0.0 { height } else { 0.0 }));
+    ui.painter().rect_filled(r, height / 2.0, col);
+}
+
+/// Draw a texture (app icon) filling `rect`.
+pub fn paint_texture(painter: &egui::Painter, tex: egui::TextureId, rect: Rect) {
+    painter.image(tex, rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
+}
+
+/// Glyph drawn at an arbitrary scale (big icon in dialogs).
+pub fn glyph_scaled(ui: &egui::Ui, center: Pos2, g: Glyph, col: Color32, scale: f32) { paint_glyph(ui.painter(), center, g, col, scale); }
+
+/// Square tile showing an app icon (texture) or, without one, a flat hue with a glyph.
+pub fn strip_icon(ui: &mut egui::Ui, size: f32, tex: Option<egui::TextureId>, fill: Color32, glyph: Glyph, ink: Color32) -> egui::Response {
+    let c = p(ui);
+    match tex {
+        Some(t) => {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+            ui.painter().rect_filled(rect, 6.0, c.card);
+            paint_texture(ui.painter(), t, Rect::from_center_size(rect.center(), Vec2::splat(size * 0.72)));
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        }
+        None => icon_tile(ui, size, fill, glyph, ink),
+    }
 }

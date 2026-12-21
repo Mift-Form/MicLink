@@ -217,3 +217,16 @@ mod tests {
         assert!(build_effect(&FxCfg::Vst3 { path: "x.vst3".into(), state: None }, 48000.0).is_err());
     }
 }
+
+/// Magnitude response (dB) of a chain of EQ bands at `f` Hz, for drawing the curve.
+pub fn eq_response_db(bands: &[BandCfg], fs: f32, f: f32) -> f32 {
+    let w = 2.0 * PI * f / fs;
+    let (sw, cw) = w.sin_cos();
+    let (s2, c2) = (2.0 * w).sin_cos();
+    bands.iter().map(|b| {
+        let c = Coef::design(b, fs);
+        let (nr, ni) = (c.b0 + c.b1 * cw + c.b2 * c2, -(c.b1 * sw + c.b2 * s2));
+        let (dr, di) = (1.0 + c.a1 * cw + c.a2 * c2, -(c.a1 * sw + c.a2 * s2));
+        10.0 * ((nr * nr + ni * ni) / (dr * dr + di * di).max(1e-12)).max(1e-12).log10()
+    }).sum()
+}

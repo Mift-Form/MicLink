@@ -6,6 +6,7 @@ pub mod devices;
 pub mod dsp;
 pub mod engine;
 pub mod policy;
+pub mod quiet;
 pub mod resample;
 pub mod router;
 pub mod update;

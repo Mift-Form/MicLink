@@ -133,7 +133,7 @@ pub fn get_app_endpoint(pid: u32, render: bool) -> anyhow::Result<Option<String>
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppInfo { pub pid: u32, pub exe: String, pub name: String }
+pub struct AppInfo { pub pid: u32, pub exe: String, pub name: String, pub path: String }
 
 fn exe_of(pid: u32) -> Option<String> {
     use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -172,7 +172,7 @@ pub fn audio_apps() -> Vec<AppInfo> {
                 let Ok(pid) = c2.GetProcessId() else { continue };
                 if pid == 0 || c2.IsSystemSoundsSession().0 == 0 { continue; }
                 let Some(exe) = exe_of(pid) else { continue };
-                if !out.iter().any(|a| a.exe == exe) { out.push(AppInfo { pid, name: pretty(&exe), exe }); }
+                if !out.iter().any(|a| a.exe == exe) { out.push(AppInfo { pid, name: pretty(&exe), path: exe_path_of(pid).unwrap_or_default(), exe }); }
             }
         }
     }
@@ -209,7 +209,7 @@ pub fn window_apps() -> Vec<AppInfo> {
     let mut out: Vec<AppInfo> = vec![];
     for pid in pids {
         if let Some(exe) = exe_of(pid) {
-            if !out.iter().any(|a| a.exe == exe) { out.push(AppInfo { pid, name: pretty(&exe), exe }); }
+            if !out.iter().any(|a| a.exe == exe) { out.push(AppInfo { pid, name: pretty(&exe), path: exe_path_of(pid).unwrap_or_default(), exe }); }
         }
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -226,4 +226,48 @@ pub fn process_map() -> std::collections::HashMap<String, Vec<u32>> {
     ids.truncate(bytes as usize / 4);
     for p in ids { if p != 0 { if let Some(e) = exe_of(p) { map.entry(e).or_default().push(p); } } }
     map
+}
+
+/// Full path of a process image.
+pub fn exe_path_of(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1040];
+        let mut n = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        r.ok()?;
+        Some(String::from_utf16_lossy(&buf[..n as usize]))
+    }
+}
+
+/// The shell icon of an executable as premultiplied RGBA pixels (`size` x `size`, crisp, with alpha).
+pub fn icon_rgba(path: &str, size: i32) -> Option<(usize, usize, Vec<u8>)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS};
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY};
+    if path.is_empty() { return None; }
+    let path = path.replace('/', "\\");
+    let path = path.as_str();
+    init_com();
+    unsafe {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let hbmp = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let mut bm = BITMAP::default();
+        GetObjectW(hbmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut BITMAP as *mut c_void));
+        let (w, h) = (bm.bmWidth, bm.bmHeight);
+        if w <= 0 || h <= 0 { let _ = DeleteObject(hbmp.into()); return None; }
+        let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let hdc = GetDC(None);
+        let n = GetDIBits(hdc, hbmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut c_void), &mut bi, DIB_RGB_COLORS);
+        ReleaseDC(None, hdc);
+        let _ = DeleteObject(hbmp.into());
+        if n == 0 { return None; }
+        for px in buf.chunks_exact_mut(4) { px.swap(0, 2); } // BGRA -> RGBA
+        Some((w as usize, h as usize, buf))
+    }
 }
