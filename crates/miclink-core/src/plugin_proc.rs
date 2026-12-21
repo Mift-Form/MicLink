@@ -106,15 +106,33 @@ pub(crate) struct Audio {
     child: Child,
     seq: u32,
     stalled: Option<Instant>,
+    /// Ended by us because it stopped answering.
+    hung: bool,
+}
+
+/// How a process ended, for the log; it is ended if it has not done so by itself.
+pub(crate) fn exit_of(child: &mut Child) -> String {
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return format!("exit code 0x{:08x}", s.code().unwrap_or(-1) as u32),
+            Ok(None) if t0.elapsed() < Duration::from_secs(3) => std::thread::sleep(Duration::from_millis(20)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return "it did not end and was stopped".into(); }
+        }
+    }
 }
 
 impl Audio {
+    pub fn ending(mut self) -> String {
+        if self.hung { let _ = self.child.wait(); "it stopped answering and was stopped".into() } else { exit_of(&mut self.child) }
+    }
+
     /// Process `buf` in place. Left untouched if the plugin is late, hung or gone.
     pub fn process(&mut self, buf: &mut [f32], rate: f32) {
         let sh = self.ch.shared();
         if let Some(since) = self.stalled {
             if sh.done.load(Acquire) != self.seq {
-                if since.elapsed() > HUNG { let _ = self.child.kill(); }
+                if since.elapsed() > HUNG { self.hung = true; let _ = self.child.kill(); }
                 return;
             }
             self.stalled = None;
@@ -208,7 +226,8 @@ pub(crate) fn start(format: Format, path: &str, rate: f32, state: Option<&[u8]>)
     let failed = match lines.recv_timeout(Duration::from_secs(45)) {
         Ok(FromHost::Loaded { name, params }) => {
             let saves = Arc::new(Mutex::new(HashMap::new()));
-            let audio = Audio { ch, child, seq: 0, stalled: None };
+            crate::logfile::line(format!("loaded {name} from {path} (process {}, {} parameters)", child.id(), params.len()));
+            let audio = Audio { ch, child, seq: 0, stalled: None, hung: false };
             let control = Control { tx, saves: saves.clone(), next: 0 };
             return Ok(Started { name, params, audio, control, events: Events { lines, saves } });
         }
@@ -216,8 +235,7 @@ pub(crate) fn start(format: Format, path: &str, rate: f32, state: Option<&[u8]>)
         Err(mpsc::RecvTimeoutError::Timeout) => "the plugin did not finish loading".into(),
         _ => "the plugin crashes when it is loaded".into(),
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    crate::logfile::line(format!("could not load {path}: {failed}; {}", exit_of(&mut child)));
     anyhow::bail!(failed)
 }
 
@@ -250,12 +268,13 @@ pub(crate) fn host_main() {
         let format = Format::from_tag(&format).ok_or_else(|| anyhow::anyhow!("bad format"))?;
         let b = std::thread::spawn(move || -> anyhow::Result<Box<dyn Backend>> {
             let mut b = crate::plugin::open(format, &path, rate)?;
-            if let Some(s) = state.and_then(|s| B64.decode(s).ok()) { if let Err(e) = b.load(&s) { eprintln!("[miclink] plugin state restore failed: {e}"); } }
+            if let Some(s) = state.and_then(|s| B64.decode(s).ok()) { if let Err(e) = b.load(&s) { crate::logfile::line(format!("plugin state restore failed: {e}")); } }
             Ok(b)
         }).join().map_err(|_| anyhow::anyhow!("the plugin failed while loading"))??;
         Ok((b, Channel::new(&shm, false)?))
     };
     let (mut backend, ch) = match opened() { Ok(x) => x, Err(e) => return say(&FromHost::Failed { error: format!("{e:#}") }) };
+    crate::logfile::catch_crashes(); // again: the plugin may have put its own handler in place
     let (name, params) = (backend.name(), backend.params());
 
     let backend = Arc::new(Mutex::new(backend));
@@ -288,7 +307,7 @@ pub(crate) fn host_main() {
             ToHost::Restore { state } => {
                 let params = {
                     let mut b = lock(&backend);
-                    if let Some(s) = B64.decode(state).ok() { if let Err(e) = b.load(&s) { eprintln!("[miclink] plugin state restore failed: {e}"); } }
+                    if let Some(s) = B64.decode(state).ok() { if let Err(e) = b.load(&s) { crate::logfile::line(format!("plugin state restore failed: {e}")); } }
                     b.params()
                 };
                 say(&FromHost::Params { params });

@@ -1,6 +1,7 @@
 //! Audio plugins (VST3 and VST2) behind one interface: an `Effect` for the audio chain plus a `Handle` the UI,
 //! the plugin's own window (see `plugin_window`) and state saving use while audio runs.
 use crate::dsp::Effect;
+use crate::logfile;
 use crate::plugin_proc::{self, Audio, Control, FromHost};
 use rtrb::Producer;
 use std::collections::HashSet;
@@ -67,6 +68,7 @@ const GIVE_UP_AFTER: usize = 3;
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Things the user should know about plugins (crashes) since the last call.
 pub fn take_notices() -> Vec<String> { std::mem::take(&mut *lock(&NOTICES)) }
+fn notify(text: String) { logfile::line(&text); lock(&NOTICES).push(text); }
 
 impl Plugin {
     pub fn load(format: Format, path: &str, state: Option<&[u8]>, rate: f32) -> anyhow::Result<Handle> {
@@ -142,11 +144,11 @@ fn listen(plugin: Weak<Plugin>, events: plugin_proc::Events) {
 fn restart(p: Handle) {
     *lock(&p.control) = None;
     let old = lock(&p.audio).take();
-    drop(old);
+    if let Some(a) = old { logfile::line(format!("process of {} ended: {}", p.name, a.ending())); }
     let n = { let mut c = lock(&p.crashes); c.retain(|t| t.elapsed() < Duration::from_secs(60)); c.push(Instant::now()); c.len() };
     let name = &p.name;
     if n > GIVE_UP_AFTER {
-        lock(&NOTICES).push(format!("{name} keeps crashing and was switched off. Sound passes through without it."));
+        notify(format!("{name} keeps crashing and was switched off. Sound passes through without it."));
         return;
     }
     let state = lock(&p.state).clone();
@@ -156,9 +158,9 @@ fn restart(p: Handle) {
             *lock(&p.control) = Some(s.control);
             *lock(&p.audio) = Some(s.audio);
             listen(Arc::downgrade(&p), s.events);
-            lock(&NOTICES).push(format!("{name} crashed and was restarted."));
+            notify(format!("{name} crashed and was restarted."));
         }
-        Err(e) => lock(&NOTICES).push(format!("{name} crashed and could not be restarted: {e:#}")),
+        Err(e) => notify(format!("{name} crashed and could not be restarted: {e:#}")),
     }
 }
 

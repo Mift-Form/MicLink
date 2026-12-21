@@ -52,6 +52,7 @@ impl PluginWindow {
         unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()); }
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         crate::plugin_proc::adopt(&child);
+        crate::logfile::line(format!("opening the window of {} (process {})", target.name, child.id()));
         let link = Arc::new(Link { target: Mutex::new(target.clone()), alive: true.into(), opened: false.into(), error: Mutex::new(None) });
         let (tx, rx) = mpsc::channel::<String>();
         let head = format!("OPEN {} {rate} {} ", target.format.tag(), enc(path.as_bytes()));
@@ -120,7 +121,7 @@ fn listen(link: &Link, stdout: std::process::ChildStdout, mut child: Child) {
         let mut w = m.split(' ');
         match w.next() {
             Some("OPENED") => link.opened.store(true, Relaxed),
-            Some("ERR") => { *lock(&link.error) = Some(m[3..].trim().to_string()); bye = true; }
+            Some("ERR") => { crate::logfile::line(format!("plugin window: {}", m[3..].trim())); *lock(&link.error) = Some(m[3..].trim().to_string()); bye = true; }
             Some("BYE") => bye = true,
             Some("P") => if let (Some(id), Some(v)) = (w.next().and_then(|x| x.parse().ok()), w.next().and_then(|x| x.parse().ok())) {
                 let t = lock(&link.target).clone();
@@ -137,7 +138,11 @@ fn listen(link: &Link, stdout: std::process::ChildStdout, mut child: Child) {
             _ => {}
         }
     }
-    if !bye { *lock(&link.error) = Some("The plugin's window closed unexpectedly (the plugin crashed). The effect itself keeps running.".into()); }
+    if !bye {
+        let how = crate::plugin_proc::exit_of(&mut child);
+        crate::logfile::line(format!("the window of {} closed unexpectedly: {how}", lock(&link.target).name));
+        *lock(&link.error) = Some("The plugin's window closed unexpectedly (the plugin crashed). The effect itself keeps running.".into());
+    }
     link.alive.store(false, Relaxed);
     let t0 = Instant::now();
     while matches!(child.try_wait(), Ok(None)) {
@@ -150,6 +155,7 @@ fn listen(link: &Link, stdout: std::process::ChildStdout, mut child: Child) {
 
 /// Call first thing in `main`: runs the helper and returns `true` if this process was started as one.
 pub fn run_if_helper() -> bool {
+    crate::logfile::catch_crashes();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some(crate::plugin_proc::HOST) => {
@@ -227,6 +233,7 @@ fn window_main() -> anyhow::Result<()> {
     let format = Format::from_tag(w[1]).ok_or_else(|| anyhow::anyhow!("bad format"))?;
     let (rate, path) = (w[2].parse::<f32>()?, String::from_utf8(dec(w[3]))?);
     let mut gui = Gui::open(format, &path, rate, &dec(w[4]))?;
+    crate::logfile::catch_crashes(); // again: the plugin may have put its own handler in place
     dress_windows(&format!("{} - MicLink", gui.backend().name()));
     raise_windows();
     say("OPENED");

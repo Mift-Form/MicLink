@@ -67,6 +67,8 @@ fn a_crash_is_contained_and_the_plugin_comes_back() {
     assert!(near(level(&other), 0.1), "another plugin is unaffected");
     println!("  back after a crash in {:?}", recovers(&h, 0.2));
     assert!(take_notices().iter().any(|n| n.contains("restarted")));
+    let log = std::fs::read_to_string(miclink_core::logfile::path()).unwrap();
+    for want in ["CRASH 0xc0000005 in ", "vst2_testplug.dll+0x", "ended: exit code 0xc0000005", "crashed and was restarted"] { assert!(log.contains(want), "'{want}' is not in the log:\n{log}"); }
 }
 
 fn a_hang_costs_one_late_block_and_the_plugin_comes_back() {
@@ -133,6 +135,9 @@ fn round_trip_is_short() {
 
 fn main() {
     if miclink_core::plugin_window::run_if_helper() { return; }
+    // keeps the log of these runs out of the user's one; the plugin processes inherit it
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("MICLINK_CONFIG", home.path().join("config.json"));
     let tests: &[(&str, fn())] = &[
         ("hosts_a_vst2_plugin", hosts_a_vst2_plugin),
         ("scan_recognises_plugins_without_loading_them", scan_recognises_plugins_without_loading_them),

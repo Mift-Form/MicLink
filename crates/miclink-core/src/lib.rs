@@ -8,6 +8,7 @@ pub mod engine;
 pub mod policy;
 pub mod plugin;
 mod plugin_proc;
+pub mod logfile;
 pub mod plugin_window;
 pub mod quiet;
 pub mod resample;

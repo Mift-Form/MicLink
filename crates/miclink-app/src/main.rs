@@ -146,6 +146,8 @@ pub struct App {
     pub sys_check: std::time::Instant,
     state_check: std::time::Instant,
     instance: Option<system::Instance>,
+    /// The last error written to the log.
+    logged_error: Option<String>,
 }
 
 pub fn ensure_matrix(cfg: &mut Config) {
@@ -231,7 +233,7 @@ impl App {
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs_rx: None, devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
             create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, born: std::time::Instant::now(), clicks: scripted_clicks(), icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
-            sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None,
+            sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None, logged_error: None,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
         app.start_scan();
@@ -508,6 +510,7 @@ impl App {
                     }
                 }
                 h.sync_live(&self.cfg);
+                for f in h.failures.iter().chain(&h.fx_failures) { miclink_core::logfile::line(format!("audio engine: {f}")); }
                 if h.failures.is_empty() {
                     self.retries = 0; self.retry_at = None;
                     if self.engine_error { self.error = None; self.engine_error = false; }
@@ -815,6 +818,12 @@ impl eframe::App for App {
         else if self.save && !ctx.input(|i| i.pointer.any_down()) { self.save_config(); }
         if self.router_dirty && self.engine.is_some() { self.update_router(); }
 
+        // whatever is shown to the user as an error is also written down
+        if self.error != self.logged_error {
+            if let Some(e) = &self.error { miclink_core::logfile::line(format!("shown: {e}")); }
+            self.logged_error = self.error.clone();
+        }
+
         // an update was installed: relaunch the new build
         let installed = self.upd.lock().unwrap().1.take();
         if installed.is_some() {
@@ -860,9 +869,9 @@ fn spawn_updater(state: Arc<Mutex<(String, Option<String>)>>, rx: mpsc::Receiver
             let r = miclink_core::update::update_now();
             let mut s = state.lock().unwrap();
             match r {
-                Ok(Some(v)) => { s.0 = format!("updated to v{v}, restarting…"); s.1 = Some(v); }
+                Ok(Some(v)) => { miclink_core::logfile::line(format!("updated to {v}")); s.0 = format!("updated to v{v}, restarting…"); s.1 = Some(v); }
                 Ok(None) => s.0 = "up to date".into(),
-                Err(e) => s.0 = format!("update check failed: {e}"),
+                Err(e) => { miclink_core::logfile::line(format!("update check failed: {e:#}")); s.0 = format!("update check failed: {e}") }
             }
             drop(s);
             ctx.request_repaint();
@@ -876,9 +885,12 @@ fn main() -> eframe::Result {
     let test = std::env::var_os("MICLINK_CONFIG").is_some();
     let instance = if test { None } else { match system::claim_single_instance() { Some(i) => Some(i), None => return Ok(()) } };
     miclink_core::quiet::recover();
+    miclink_core::logfile::line(format!("MicLink {} started", miclink_core::update::VERSION));
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_decorations(false).with_icon(egui::IconData { rgba: include_bytes!("../../../assets/icon_256.rgba").to_vec(), width: 256, height: 256 }).with_inner_size([1360.0, 760.0]).with_min_inner_size([980.0, 520.0]).with_title("MicLink"),
         ..Default::default()
     };
-    eframe::run_native("MicLink", opts, Box::new(move |cc| { let mut app = App::new(cc); app.instance = instance; Ok(Box::new(app)) }))
+    let ended = eframe::run_native("MicLink", opts, Box::new(move |cc| { let mut app = App::new(cc); app.instance = instance; Ok(Box::new(app)) }));
+    miclink_core::logfile::line(match &ended { Ok(()) => "MicLink closed".to_string(), Err(e) => format!("MicLink stopped with an error: {e}") });
+    ended
 }
