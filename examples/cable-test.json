@@ -1,0 +1,4 @@
+{"channels":[{"id":"cab","name":"Cable Music","kind":"capture","device":"Microphone (MicLink Music)"},
+             {"id":"sys","name":"System default","kind":"loopback","device":"System (Elgato Virtual Audio)"}],
+ "mixes":[{"id":"a","name":"A","device":"VG259QM"}],
+ "routes":[{"channel":"cab","mix":"a","gain":1.0,"enabled":true},{"channel":"sys","mix":"a","gain":1.0,"enabled":true}]}

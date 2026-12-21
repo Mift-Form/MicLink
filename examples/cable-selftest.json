@@ -1,0 +1,4 @@
+{"channels":[{"id":"sys","name":"System loopback","kind":"loopback","device":"System (Elgato Virtual Audio)"},
+             {"id":"cab","name":"Cable Music rec","kind":"capture","device":"Microphone (MicLink Music)"}],
+ "mixes":[{"id":"tocable","name":"into cable","device":"Speakers (MicLink Music)"},{"id":"a","name":"A","device":"VG259QM"}],
+ "routes":[{"channel":"sys","mix":"tocable","gain":1.0,"enabled":true},{"channel":"cab","mix":"a","gain":1.0,"enabled":true}]}

@@ -12,6 +12,14 @@ pub enum SourceKind {
     Loopback,
 }
 
+/// A virtual cable (Virtual Cables service) that carries a category channel or an output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CableRef { pub serial: String, pub name: String }
+
+/// An application routed into a category channel, identified by its executable name (e.g. `chrome.exe`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRef { pub exe: String, pub name: String }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelCfg {
     pub id: String,
@@ -25,6 +33,12 @@ pub struct ChannelCfg {
     pub volume: f32,
     #[serde(default)]
     pub muted: bool,
+    /// Category channel: the cable that carries it (created on demand, removed with the channel).
+    #[serde(default)]
+    pub cable: Option<CableRef>,
+    /// Apps whose audio is sent into the cable.
+    #[serde(default)]
+    pub apps: Vec<AppRef>,
     #[serde(default)]
     pub fx: Vec<FxCfg>,
 }
@@ -42,6 +56,9 @@ pub struct MixCfg {
     pub muted: bool,
     #[serde(default)]
     pub fx: Vec<FxCfg>,
+    /// Output category: a cable whose playback side this mix plays on (apps like OBS record from its recording side).
+    #[serde(default)]
+    pub cable: Option<CableRef>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,6 +69,9 @@ pub struct RouteCfg {
     pub gain: f32,
     #[serde(default)]
     pub muted: bool,
+    /// Whether this crosspoint is switched on. `None` (old configs) = on if the gain is above zero.
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -119,8 +139,21 @@ fn d_attack() -> f32 { 10.0 }
 fn d_release() -> f32 { 120.0 }
 fn d_gate_release() -> f32 { 150.0 }
 
+impl ChannelCfg {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], cable: None, apps: vec![] }
+    }
+}
+
+impl MixCfg {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        MixCfg { id: id.into(), name: name.into(), device: None, volume: 1.0, muted: false, fx: vec![], cable: None }
+    }
+}
+
 impl Config {
     pub fn default_path() -> PathBuf {
+        if let Some(p) = std::env::var_os("MICLINK_CONFIG") { return PathBuf::from(p); }
         let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         base.join("MicLink").join("config.json")
     }
@@ -158,24 +191,9 @@ impl Config {
             autostart: false,
             monitor: None,
             auto_update: true,
-            channels: vec![ChannelCfg {
-                id: "mic".into(),
-                name: "Wave:3 Mic".into(),
-                kind: SourceKind::Capture,
-                device: Some("Mic In (Elgato Wave:3)".into()),
-                volume: 1.0,
-                muted: false,
-                fx: vec![],
-            }],
-            mixes: vec![MixCfg {
-                id: "monitor".into(),
-                name: "Headphones".into(),
-                device: Some("Headphones (Elgato Wave:3)".into()),
-                volume: 1.0,
-                muted: false,
-                fx: vec![],
-            }],
-            routes: vec![RouteCfg { channel: "mic".into(), mix: "monitor".into(), gain: 1.0, muted: false }],
+            channels: vec![ChannelCfg { kind: SourceKind::Capture, device: Some("Mic In (Elgato Wave:3)".into()), ..ChannelCfg::new("mic", "Wave:3 Mic") }],
+            mixes: vec![MixCfg { device: Some("Headphones (Elgato Wave:3)".into()), ..MixCfg::new("monitor", "Headphones") }],
+            routes: vec![RouteCfg { channel: "mic".into(), mix: "monitor".into(), gain: 1.0, muted: false, enabled: Some(true) }],
         }
     }
 }

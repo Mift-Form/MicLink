@@ -70,3 +70,160 @@ pub fn restore_defaults(d: &Defaults) -> anyhow::Result<usize> {
     if let Some(id) = &d.capture { if get_default(false).as_ref() != Some(id) { set_default(id)?; n += 1; } }
     Ok(n)
 }
+
+// ======================================================================= per-app output routing
+// Windows' own "app volume and device preferences" (Settings > Sound). The factory has no public header; the layout
+// below is the 21H2+ variant used by EarTrumpet (File-New-Project/EarTrumpet, AudioPolicyConfigFactoryVariantFor21H2).
+use windows::core::HSTRING;
+use windows::Win32::Media::Audio::{DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2};
+use windows::Win32::System::WinRT::RoGetActivationFactory;
+
+#[interface("ab3d4648-e242-459f-b02f-541c70306324")]
+unsafe trait IAudioPolicyConfigFactory: IUnknown {
+    // IInspectable methods (declared by hand: windows-core has no `IInspectable_Impl`)
+    fn get_iids(&self) -> HRESULT; fn get_runtime_class_name(&self) -> HRESULT; fn get_trust_level(&self) -> HRESULT;
+    fn m01(&self) -> HRESULT; fn m02(&self) -> HRESULT; fn m03(&self) -> HRESULT; fn m04(&self) -> HRESULT; fn m05(&self) -> HRESULT;
+    fn m06(&self) -> HRESULT; fn m07(&self) -> HRESULT; fn m08(&self) -> HRESULT; fn m09(&self) -> HRESULT; fn m10(&self) -> HRESULT;
+    fn m11(&self) -> HRESULT; fn m12(&self) -> HRESULT; fn m13(&self) -> HRESULT; fn m14(&self) -> HRESULT; fn m15(&self) -> HRESULT;
+    fn m16(&self) -> HRESULT; fn m17(&self) -> HRESULT; fn m18(&self) -> HRESULT; fn m19(&self) -> HRESULT;
+    fn SetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: i32, role: i32, device: *mut c_void) -> HRESULT;
+    fn GetPersistedDefaultAudioEndpoint(&self, pid: u32, flow: i32, role: i32, device: *mut *mut c_void) -> HRESULT;
+    fn ClearAllPersistedApplicationDefaultEndpoints(&self) -> HRESULT;
+}
+
+const MMDEVAPI: &str = r"\\?\SWD#MMDEVAPI#";
+const RENDER_SUFFIX: &str = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+const CAPTURE_SUFFIX: &str = "#{2eef81be-33fa-4800-9670-1cd474972c3f}";
+
+fn policy_factory() -> anyhow::Result<IAudioPolicyConfigFactory> {
+    init_com();
+    unsafe {
+        RoGetActivationFactory::<IAudioPolicyConfigFactory>(&HSTRING::from("Windows.Media.Internal.AudioPolicyConfig"))
+            .map_err(|e| anyhow::anyhow!("per-app audio routing is not available on this Windows build: {e}"))
+    }
+}
+
+fn long_id(cpal_id: &str, render: bool) -> HSTRING {
+    HSTRING::from(format!("{MMDEVAPI}{}{}", endpoint_id(cpal_id), if render { RENDER_SUFFIX } else { CAPTURE_SUFFIX }))
+}
+
+/// Send process `pid`'s audio to `device` (cpal id), or back to the system default with `None`.
+pub fn set_app_endpoint(pid: u32, device: Option<&str>, render: bool) -> anyhow::Result<()> {
+    let f = policy_factory()?;
+    let h = device.map(|d| long_id(d, render));
+    let ptr: *mut c_void = match &h { Some(h) => unsafe { std::mem::transmute_copy::<HSTRING, *mut c_void>(h) }, None => std::ptr::null_mut() };
+    let flow = if render { 0 } else { 1 };
+    unsafe {
+        for role in [1, 0] { f.SetPersistedDefaultAudioEndpoint(pid, flow, role, ptr).ok().map_err(|e| anyhow::anyhow!("SetPersistedDefaultAudioEndpoint({pid}): {e}"))?; }
+    }
+    Ok(())
+}
+
+/// Endpoint currently persisted for `pid` (cpal-style id), `None` = follows the system default.
+pub fn get_app_endpoint(pid: u32, render: bool) -> anyhow::Result<Option<String>> {
+    let f = policy_factory()?;
+    let mut out: *mut c_void = std::ptr::null_mut();
+    unsafe { f.GetPersistedDefaultAudioEndpoint(pid, if render { 0 } else { 1 }, 1, &mut out).ok()?; }
+    if out.is_null() { return Ok(None); }
+    let h: HSTRING = unsafe { std::mem::transmute::<*mut c_void, HSTRING>(out) };
+    let s = h.to_string_lossy();
+    let inner = s.strip_prefix(MMDEVAPI).unwrap_or(&s);
+    let inner = inner.strip_suffix(RENDER_SUFFIX).or_else(|| inner.strip_suffix(CAPTURE_SUFFIX)).unwrap_or(inner);
+    Ok(if inner.is_empty() { None } else { Some(format!("wasapi:{inner}")) })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppInfo { pub pid: u32, pub exe: String, pub name: String }
+
+fn exe_of(pid: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut n = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        r.ok()?;
+        let path = String::from_utf16_lossy(&buf[..n as usize]);
+        std::path::Path::new(&path).file_name().map(|f| f.to_string_lossy().to_lowercase())
+    }
+}
+
+fn pretty(exe: &str) -> String {
+    let stem = exe.strip_suffix(".exe").unwrap_or(exe);
+    let mut c = stem.chars();
+    match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => String::new() }
+}
+
+/// Apps that currently have an audio session on any playback device (one entry per executable).
+pub fn audio_apps() -> Vec<AppInfo> {
+    init_com();
+    let mut out: Vec<AppInfo> = vec![];
+    unsafe {
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+        let Ok(coll) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
+        for i in 0..coll.GetCount().unwrap_or(0) {
+            let Ok(dev) = coll.Item(i) else { continue };
+            let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(se) = mgr.GetSessionEnumerator() else { continue };
+            for j in 0..se.GetCount().unwrap_or(0) {
+                let Ok(ctl) = se.GetSession(j) else { continue };
+                let Ok(c2) = windows::core::Interface::cast::<IAudioSessionControl2>(&ctl) else { continue };
+                let Ok(pid) = c2.GetProcessId() else { continue };
+                if pid == 0 || c2.IsSystemSoundsSession().0 == 0 { continue; }
+                let Some(exe) = exe_of(pid) else { continue };
+                if !out.iter().any(|a| a.exe == exe) { out.push(AppInfo { pid, name: pretty(&exe), exe }); }
+            }
+        }
+    }
+    out
+}
+
+/// Every process id currently running the given executable (e.g. a browser has many).
+pub fn pids_of(exe: &str) -> Vec<u32> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut ids = vec![0u32; 4096];
+    let mut bytes = 0u32;
+    unsafe { if EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut bytes).is_err() { return vec![]; } }
+    ids.truncate(bytes as usize / 4);
+    ids.into_iter().filter(|&p| p != 0 && exe_of(p).as_deref() == Some(exe)).collect()
+}
+
+/// Apps that own a visible top-level window (what the user thinks of as "running apps").
+pub fn window_apps() -> Vec<AppInfo> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible};
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(h).as_bool() && GetWindowTextLengthW(h) > 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                (*(l.0 as *mut Vec<u32>)).push(pid);
+            }
+        }
+        BOOL(1)
+    }
+    let mut pids: Vec<u32> = vec![];
+    unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut pids as *mut Vec<u32> as isize)); }
+    let mut out: Vec<AppInfo> = vec![];
+    for pid in pids {
+        if let Some(exe) = exe_of(pid) {
+            if !out.iter().any(|a| a.exe == exe) { out.push(AppInfo { pid, name: pretty(&exe), exe }); }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// All running processes grouped by executable name (lowercase), computed once per call.
+pub fn process_map() -> std::collections::HashMap<String, Vec<u32>> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut ids = vec![0u32; 4096];
+    let mut bytes = 0u32;
+    let mut map: std::collections::HashMap<String, Vec<u32>> = Default::default();
+    unsafe { if EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut bytes).is_err() { return map; } }
+    ids.truncate(bytes as usize / 4);
+    for p in ids { if p != 0 { if let Some(e) = exe_of(p) { map.entry(e).or_default().push(p); } } }
+    map
+}

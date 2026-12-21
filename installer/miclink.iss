@@ -30,7 +30,7 @@ DisableProgramGroupPage=yes
 UsedUserAreasWarning=no
 
 [Tasks]
-Name: "vcables"; Description: "Install virtual audio cables (USBip driver + Virtual Cables service): Music, Game, Browser, Voice Chat, Stream Mix, Record Mix"; GroupDescription: "Virtual audio devices:"
+Name: "vcables"; Description: "Install the virtual audio cable service (USBip driver + Virtual Cables). No cables are created until you add a category in MicLink"; GroupDescription: "Virtual audio devices:"
 Name: "autostart"; Description: "Start MicLink with Windows"; GroupDescription: "Options:"; Flags: unchecked
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Options:"; Flags: unchecked
 
@@ -64,13 +64,7 @@ Filename: "{app}\VirtualCables\VirtualCables.exe"; Parameters: "--uninstall-serv
 const
   CablesToml =
     'listen = "127.0.0.1:3240"' + #13#10 +
-    'latency_ms = 40' + #13#10 + #13#10 +
-    '[[cable]]' + #13#10 + 'id = 1' + #13#10 + 'serial = "4D4C0001"' + #13#10 + 'name = "MicLink Music"' + #13#10 + #13#10 +
-    '[[cable]]' + #13#10 + 'id = 2' + #13#10 + 'serial = "4D4C0002"' + #13#10 + 'name = "MicLink Game"' + #13#10 + #13#10 +
-    '[[cable]]' + #13#10 + 'id = 3' + #13#10 + 'serial = "4D4C0003"' + #13#10 + 'name = "MicLink Browser"' + #13#10 + #13#10 +
-    '[[cable]]' + #13#10 + 'id = 4' + #13#10 + 'serial = "4D4C0004"' + #13#10 + 'name = "MicLink Voice Chat"' + #13#10 + #13#10 +
-    '[[cable]]' + #13#10 + 'id = 5' + #13#10 + 'serial = "4D4C0005"' + #13#10 + 'name = "MicLink Stream Mix"' + #13#10 + #13#10 +
-    '[[cable]]' + #13#10 + 'id = 6' + #13#10 + 'serial = "4D4C0006"' + #13#10 + 'name = "MicLink Record Mix"' + #13#10;
+    'latency_ms = 40' + #13#10;
 
 function UsbipPath(): String;
 begin

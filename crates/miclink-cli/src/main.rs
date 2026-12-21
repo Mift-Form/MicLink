@@ -30,6 +30,8 @@ enum Cmd {
     Autostart { action: String },
     /// Show or change the Windows default devices: `default get` | `default set out|in "<full device name>"`
     Default { action: String, flow: Option<String>, device: Option<String> },
+    /// Virtual cables: `cables list` | `cables add "<name>"` | `cables remove <serial>`
+    Cables { action: String, arg: Option<String> },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -65,6 +67,12 @@ fn main() -> anyhow::Result<()> {
             }
             h.stop();
         }
+        Cmd::Cables { action, arg } => match action.as_str() {
+            "list" => { for c in miclink_core::cables::list()? { println!("{:>3}  {}  {}", c.id, c.serial, c.name); } }
+            "add" => { let c = miclink_core::cables::add(&arg.ok_or_else(|| anyhow::anyhow!("name required"))?)?; println!("created {} ({})", c.name, c.serial); }
+            "remove" => { miclink_core::cables::remove(&arg.ok_or_else(|| anyhow::anyhow!("serial required"))?)?; println!("removed"); }
+            _ => anyhow::bail!("use: cables list | add <name> | remove <serial>"),
+        },
         Cmd::Default { action, flow, device } => match action.as_str() {
             "get" => {
                 for (label, render) in [("out", true), ("in", false)] {

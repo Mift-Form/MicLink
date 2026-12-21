@@ -1,11 +1,13 @@
 //! MicLink core: virtual-mixer audio engine (input channels x output mixes).
 pub mod autostart;
+pub mod cables;
 pub mod config;
 pub mod devices;
 pub mod dsp;
 pub mod engine;
 pub mod policy;
 pub mod resample;
+pub mod router;
 pub mod update;
 pub mod vst3;
 

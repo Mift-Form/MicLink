@@ -1,0 +1,3 @@
+{"channels":[{"id":"cab","name":"Selftest cable","kind":"capture","device":"Microphone (MicLink Selftest)"}],
+ "mixes":[{"id":"a","name":"A","device":"Browser (Elgato Virtual Audio)"}],
+ "routes":[{"channel":"cab","mix":"a","gain":1.0,"enabled":true}]}

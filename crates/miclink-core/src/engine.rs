@@ -123,7 +123,7 @@ impl Engine {
             let ci = cfg.channels.iter().position(|c| c.id == r.channel).unwrap();
             let mi = cfg.mixes.iter().position(|m| m.id == r.mix).unwrap();
             let blocked = cfg.channels[ci].kind == SourceKind::Loopback && op.ins[ci].3 == op.outs[mi].3;
-            Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: r.muted.into(), blocked }
+            Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: (r.muted || r.enabled.unwrap_or(r.gain > 0.0) == false).into(), blocked }
         }).collect();
         let mon_idx = cfg.monitor.as_ref().and_then(|m| m.mix.as_ref()).and_then(|id| cfg.mixes.iter().position(|x| &x.id == id)).unwrap_or(NO_MIX);
         let monitor = Monitor {
@@ -322,7 +322,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<Vec<cpal:
 
     for (mi, m) in cfg.mixes.iter().enumerate() {
         let mut readers = std::mem::take(&mut mix_readers[mi]);
-        let mut route_gain_prev: Vec<f32> = readers.iter().map(|(_, ri, _, bl)| { let r = &cfg.routes[*ri]; if r.muted || *bl { 0.0 } else { r.gain } }).collect();
+        let mut route_gain_prev: Vec<f32> = readers.iter().map(|(_, ri, _, bl)| { let r = &cfg.routes[*ri]; if r.muted || *bl || !r.enabled.unwrap_or(r.gain > 0.0) { 0.0 } else { r.gain } }).collect();
         let mut mon_prod = mon_prods[mi].take();
         let nch = outs[mi].2 as usize;
         let sh2 = sh.clone();
