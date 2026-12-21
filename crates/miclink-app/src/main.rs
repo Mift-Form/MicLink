@@ -2,6 +2,7 @@
 //! MicLink standalone: mixer matrix (inputs as rows x outputs as columns) wired to the real engine.
 //! Categories (virtual channels) own a virtual cable that is created when you add them and removed with them.
 mod dialogs;
+mod glass;
 mod theme;
 mod views;
 
@@ -97,6 +98,10 @@ pub struct App {
     pub icons: HashMap<String, Option<egui::TextureHandle>>,
     /// cable names being created right now (so two quick adds never pick the same name)
     pub reserved: HashSet<String>,
+    /// (glass wanted, dark) last applied to the window
+    pub glass_state: Option<(bool, bool)>,
+    pub sys_check: std::time::Instant,
+    pub sys_transparent: bool,
 }
 
 pub fn ensure_matrix(cfg: &mut Config) {
@@ -152,6 +157,7 @@ impl App {
             in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None, edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, busy: 0, unavailable: HashSet::new(),
             create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(),
+            glass_state: None, sys_check: std::time::Instant::now(), sys_transparent: true,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
         app.restart_engine();
@@ -360,6 +366,24 @@ impl App {
         self.router.set_desired(want);
     }
 
+    /// Keep the window backdrop, the glass palette and reduced-motion in step with the system and the setting.
+    fn sync_window_effects(&mut self, ctx: &egui::Context) {
+        if self.glass_state.is_none() || self.sys_check.elapsed().as_secs() >= 2 {
+            self.sys_check = std::time::Instant::now();
+            theme::set_reduced_motion(!glass::animations_enabled());
+            self.sys_transparent = glass::transparency_enabled();
+        }
+        let want = self.cfg.glass && self.sys_transparent && std::env::var_os("MICLINK_GLASS_OFF").is_none();
+        let dark = ctx.theme() == egui::Theme::Dark;
+        if self.glass_state != Some((want, dark)) {
+            let Some(hwnd) = glass::find_window() else { return };
+            let ok = glass::set_backdrop(hwnd, want, dark);
+            theme::set_glass(want && ok);
+            theme::apply_styles(ctx);
+            self.glass_state = Some((want, dark));
+        }
+    }
+
     pub fn refresh_apps(&mut self) {
         if self.apps_refreshed.is_some_and(|t| t.elapsed().as_secs() < 2) { return; }
         self.apps_refreshed = Some(std::time::Instant::now());
@@ -442,9 +466,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // glass: fully transparent so the blurred backdrop shows; otherwise the opaque panel colour
+        if theme::glass() { [0.0, 0.0, 0.0, 0.0] } else { visuals.panel_fill.to_normalized_gamma_f32() }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        self.sync_window_effects(&ctx);
         self.drain_jobs();
         self.poll_meters();
         for w in &self.editors { let _ = w.service_platform_events(); }
@@ -507,7 +537,7 @@ fn spawn_updater(state: Arc<Mutex<(String, Option<String>)>>, rx: mpsc::Receiver
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1360.0, 760.0]).with_min_inner_size([980.0, 520.0]).with_title("MicLink"),
+        viewport: egui::ViewportBuilder::default().with_transparent(true).with_inner_size([1360.0, 760.0]).with_min_inner_size([980.0, 520.0]).with_title("MicLink"),
         ..Default::default()
     };
     eframe::run_native("MicLink", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

@@ -2268,6 +2268,8 @@ dependencies = [
  "eframe",
  "miclink-core",
  "vst3-host",
+ "windows 0.101.0",
+ "winreg",
 ]
 
 [[package]]

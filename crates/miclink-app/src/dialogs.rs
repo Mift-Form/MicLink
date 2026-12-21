@@ -13,7 +13,7 @@ fn pal_of(ctx: &egui::Context) -> Pal { crate::theme::pal(ctx.theme() == egui::T
 
 /// Opaque dialog frame that fades in.
 fn dialog_frame(c: &Pal, t: f32) -> egui::Frame {
-    egui::Frame::new().fill(c.elevated.gamma_multiply(t)).stroke(Stroke::new(1.0, c.tile_border.gamma_multiply(t))).corner_radius(12.0).inner_margin(20.0)
+    egui::Frame::new().fill(c.elevated.gamma_multiply(t)).stroke(Stroke::new(1.0, c.tile_border.gamma_multiply(t))).corner_radius(20.0).inner_margin(22.0)
 }
 
 /// One selectable row inside a menu: icon + label (+ muted detail). Hover fades in.
@@ -22,7 +22,7 @@ fn menu_row(ui: &mut egui::Ui, tex: Option<TextureId>, glyph: Glyph, label: &str
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
-    ui.painter().rect_filled(rect, 6.0, c.tile_hover.gamma_multiply(hv));
+    ui.painter().rect_filled(rect, 10.0, c.tile_hover.gamma_multiply(hv));
     let icon_c = rect.left_center() + Vec2::new(22.0, 0.0);
     match tex {
         Some(t) => paint_texture(ui.painter(), t, Rect::from_center_size(icon_c, Vec2::splat(22.0))),
@@ -51,7 +51,7 @@ fn popup_area(ctx: &egui::Context, id: &str, pos: Pos2, width: f32, above: bool,
     area = if above { area.pivot(Align2::LEFT_BOTTOM).fixed_pos(pos + Vec2::new(0.0, slide)) } else { area.fixed_pos(pos + Vec2::new(0.0, slide)) };
     area.show(ctx, |ui| {
         ui.set_opacity(t);
-        egui::Frame::new().fill(c.elevated).stroke(Stroke::new(1.0, c.tile_border)).corner_radius(10.0).inner_margin(8.0).show(ui, |ui| {
+        egui::Frame::new().fill(c.elevated).stroke(Stroke::new(1.0, c.tile_border)).corner_radius(16.0).inner_margin(8.0).show(ui, |ui| {
             ui.set_width(width);
             add(ui);
         });
@@ -159,6 +159,7 @@ fn draw_settings(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
             app.cfg.autostart = app.autostart; pend.live = true;
         }
         if ui.checkbox(&mut app.cfg.auto_update, "Update automatically").changed() { pend.live = true; }
+        if ui.checkbox(&mut app.cfg.glass, "Glass effect (blur behind the window)").changed() { pend.live = true; }
         ui.add_space(4.0);
         let st = app.upd.lock().unwrap().0.clone();
         ui.horizontal(|ui| {
@@ -215,7 +216,7 @@ fn tabs(ui: &mut egui::Ui, current: &mut usize, labels: &[&str]) {
     }
 }
 
-fn card_frame(c: &Pal) -> egui::Frame { egui::Frame::new().fill(c.card).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 10)) }
+fn card_frame(c: &Pal) -> egui::Frame { egui::Frame::new().fill(c.card).stroke(Stroke::new(1.0, c.tile_border)).corner_radius(14.0).inner_margin(egui::Margin::symmetric(12, 10)) }
 
 /// Colour chip button used to add an effect.
 fn chip(ui: &mut egui::Ui, label: &str, col: Color32) -> egui::Response {

@@ -44,24 +44,43 @@ pub fn pal(dark: bool) -> Pal {
               track: rgb(0xD4, 0xD4, 0xD4), track_fill: rgb(0xA8, 0xA8, 0xA8), thumb: rgb(0x6A, 0x6A, 0x6A),
               surface: rgb(0xFF, 0xFF, 0xFF), raised: rgb(0xEE, 0xEE, 0xEE), border: rgb(0xDD, 0xDD, 0xDD) }
     };
+    if glass() {
+        let a = Color32::from_rgba_unmultiplied;
+        if dark {
+            p.bg = a(14, 14, 18, 210); p.sidebar = a(0, 0, 0, 186); p.tile = a(255, 255, 255, 17); p.tile_hover = a(255, 255, 255, 32); p.tile_border = a(255, 255, 255, 30);
+            p.card = a(255, 255, 255, 15); p.elevated = a(28, 28, 33, 238); p.raised = a(255, 255, 255, 26); p.border = a(255, 255, 255, 34); p.danger_tile = a(255, 96, 86, 62);
+        } else {
+            p.bg = a(246, 246, 249, 184); p.sidebar = a(255, 255, 255, 156); p.tile = a(255, 255, 255, 150); p.tile_hover = a(255, 255, 255, 214); p.tile_border = a(0, 0, 0, 20);
+            p.card = a(255, 255, 255, 120); p.elevated = a(252, 252, 255, 242); p.raised = a(255, 255, 255, 170); p.border = a(0, 0, 0, 26); p.danger_tile = a(214, 64, 54, 44);
+        }
+    }
     p.surface = p.tile;
     p
 }
+
+static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Translucent glass surfaces (needs the window backdrop); off = opaque surfaces.
+pub fn glass() -> bool { GLASS.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn set_glass(on: bool) { GLASS.store(on, std::sync::atomic::Ordering::Relaxed); }
+/// Honour Windows "Animation effects = off": every transition becomes instant.
+pub fn reduced_motion() -> bool { REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn set_reduced_motion(on: bool) { REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed); }
 
 pub fn p(ui: &egui::Ui) -> Pal { pal(ui.visuals().dark_mode) }
 
 fn style_for(theme: Theme) -> impl FnOnce(&mut egui::Style) {
     move |s: &mut egui::Style| {
         let c = pal(theme == Theme::Dark);
-        let r = CornerRadius::same(4);
+        let r = CornerRadius::same(8);
         let v = &mut s.visuals;
         v.panel_fill = c.bg;
         v.window_fill = c.tile;
         v.extreme_bg_color = c.raised;
         v.faint_bg_color = c.tile;
         v.window_stroke = Stroke::new(1.0, c.tile_border);
-        v.window_corner_radius = CornerRadius::same(8);
-        v.menu_corner_radius = CornerRadius::same(6);
+        v.window_corner_radius = CornerRadius::same(18);
+        v.menu_corner_radius = CornerRadius::same(12);
         v.window_shadow = Shadow::NONE;
         v.popup_shadow = Shadow::NONE;
         // selected rows/tabs: soft accent wash with normal-contrast text (selection.stroke colours the text)
@@ -105,6 +124,12 @@ fn style_for(theme: Theme) -> impl FnOnce(&mut egui::Style) {
 }
 
 /// Install fonts + both themes. The active one follows the system (override for testing: MICLINK_THEME=light|dark).
+/// (Re)build both themes from the current palette (call again after toggling glass).
+pub fn apply_styles(ctx: &egui::Context) {
+    ctx.style_mut_of(Theme::Dark, style_for(Theme::Dark));
+    ctx.style_mut_of(Theme::Light, style_for(Theme::Light));
+}
+
 pub fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
@@ -208,7 +233,7 @@ pub fn glyph_button(ui: &mut egui::Ui, g: Glyph, tint: Option<Color32>, tip: &st
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
     let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
-    ui.painter().rect_filled(rect, 4.0, c.tile_hover.gamma_multiply(hv));
+    ui.painter().rect_filled(rect, 8.0, c.tile_hover.gamma_multiply(hv));
     if resp.has_focus() { ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside); }
     paint_glyph(ui.painter(), rect.center(), g, tint.unwrap_or(c.text), 1.0);
     resp
@@ -217,7 +242,7 @@ pub fn glyph_button(ui: &mut egui::Ui, g: Glyph, tint: Option<Color32>, tip: &st
 /// Rounded-square icon tile (strip identity).
 pub fn icon_tile(ui: &mut egui::Ui, size: f32, fill: Color32, glyph: Glyph, glyph_col: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    ui.painter().rect_filled(rect, 6.0, fill);
+    ui.painter().rect_filled(rect, size * 0.28, fill);
     paint_glyph(ui.painter(), rect.center(), glyph, glyph_col, size / 36.0 * 1.15);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -237,8 +262,12 @@ pub fn tile<R>(ui: &mut egui::Ui, size: Vec2, fill: Color32, id: egui::Id, inner
     let bg = ui.interact(rect, id, Sense::click());
     let hv = ease(ui.ctx(), id.with("hov"), bg.hovered() && fill == c.tile, 0.14);
     let fill = if fill == c.tile { lerp_color(c.tile, c.tile_hover, hv) } else { fill };
-    ui.painter().rect_filled(rect, 4.0, fill);
-    ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(rect, 12.0, fill);
+    ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside);
+    if glass() { // specular edge: a faint light catching the top of the glass
+        let hl = if ui.visuals().dark_mode { Color32::from_white_alpha(46) } else { Color32::from_white_alpha(230) };
+        ui.painter().line_segment([rect.left_top() + Vec2::new(13.0, 1.0), rect.right_top() + Vec2::new(-13.0, 1.0)], Stroke::new(1.0, hl));
+    }
     let inner_rect = rect.shrink2(Vec2::new(10.0, 0.0));
     // a child ui draws on top without moving the parent layout cursor (scope_builder would)
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -309,14 +338,26 @@ pub fn appear(ctx: &egui::Context, id: egui::Id, secs: f32) -> f32 {
     let t0 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, std::time::Instant::now));
     let t = (t0.elapsed().as_secs_f32() / secs).clamp(0.0, 1.0);
     if t < 1.0 { ctx.request_repaint(); }
-    1.0 - (1.0 - t).powi(3) // ease-out
+    if reduced_motion() { return 1.0; }
+    1.0 - 2.0f32.powf(-10.0 * t) // ease-out expo: arrives fast, settles softly
 }
 
 /// Forget an `appear` id so the animation plays again next time.
 pub fn reset_appear(ctx: &egui::Context, id: egui::Id) { ctx.data_mut(|d| d.remove::<std::time::Instant>(id)); }
 
 /// Smooth 0..1 follower of a bool (hover, selection...).
-pub fn ease(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 { ctx.animate_bool_with_time(id, on, secs) }
+pub fn ease(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 {
+    let target = if on { 1.0 } else { 0.0 };
+    if reduced_motion() { return target; }
+    // exponential smoothing: fast start, soft landing, interruptible (no restart when the target flips)
+    let key = id.with("smooth");
+    let cur: f32 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || target));
+    let dt = ctx.input(|i| i.stable_dt).min(0.05);
+    let mut next = cur + (target - cur) * (1.0 - (-(5.0 / secs.max(0.01)) * dt).exp());
+    if (next - target).abs() < 0.002 { next = target; } else { ctx.request_repaint(); }
+    ctx.data_mut(|d| d.insert_temp(key, next));
+    next
+}
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;

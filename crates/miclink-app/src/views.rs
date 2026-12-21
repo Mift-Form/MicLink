@@ -25,9 +25,9 @@ fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> egu
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
     let sel = ease(ui.ctx(), resp.id.with("sel"), selected, 0.18);
-    ui.painter().rect_filled(rect, 4.0, lerp_color(c.tile_hover.gamma_multiply(hv), c.tile, sel));
+    ui.painter().rect_filled(rect, 10.0, lerp_color(c.tile_hover.gamma_multiply(hv), c.tile, sel));
     ui.painter().rect_filled(Rect::from_min_size(rect.left_center() - Vec2::new(0.0, 8.0 * sel), Vec2::new(3.0, 16.0 * sel)), 2.0, c.accent);
-    if resp.has_focus() { ui.painter().rect_stroke(rect, 4.0, egui::Stroke::new(2.0, c.accent), egui::StrokeKind::Inside); }
+    if resp.has_focus() { ui.painter().rect_stroke(rect, 10.0, egui::Stroke::new(2.0, c.accent), egui::StrokeKind::Inside); }
     glyph_at(ui, rect.left_center() + Vec2::new(22.0, 0.0), glyph, c.text);
     ui.painter().text(rect.left_center() + Vec2::new(42.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), c.text);
     resp
