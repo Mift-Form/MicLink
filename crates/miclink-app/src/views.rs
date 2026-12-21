@@ -17,7 +17,7 @@ const ICON: f32 = 36.0;
 const BTN: f32 = 28.0;
 const NAME_W: f32 = 100.0;
 const ROW_FADER: f32 = 66.0;
-const CELL_FADER: f32 = 124.0;
+const CELL_FADER: f32 = 92.0;
 
 fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> egui::Response {
     let c = p(ui);
@@ -172,14 +172,18 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     if off { caption(ui, "Unavailable"); return; }
                     if blocked { caption(ui, "Blocked: would feed back"); return; }
                     if !on { if hovered { caption(ui, "Click to route here"); } return; }
-                    // [mute 28][10][fader 124][10][remove 28] = exactly the 200 px inside the tile: centred
+                    // [mute 28][8][fader 92][8][effects 28][8][remove 28] = exactly the 200 px inside the tile: centred
                     let (g, tint) = if r.muted { (Glyph::SpeakerOff, Some(c.danger)) } else { (Glyph::Speaker, None) };
                     let b = glyph_button(ui, g, tint, if r.muted { "Unmute" } else { "Mute" });
                     if r.muted { ui.painter().rect_stroke(b.rect.shrink(1.0), 4.0, egui::Stroke::new(1.0, c.danger), egui::StrokeKind::Inside); }
                     if b.clicked() { r.muted = !r.muted; pend.live = true; if let Some(h) = engine.as_ref() { let _ = h.set_route_mute(&cid, &mid, r.muted); } }
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     if fader(ui, &mut r.gain, CELL_FADER) { pend.live = true; if let Some(h) = engine.as_ref() { let _ = h.set_route_gain(&cid, &mid, r.gain); } }
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
+                    // effects for this one crosspoint (accent colour when it has any)
+                    let fxc = if r.fx.is_empty() { c.muted } else { c.accent };
+                    if glyph_button(ui, Glyph::Bars, Some(fxc), "Effects on this path").clicked() { pend.fx = Some(Target::Cell(ci, mi)); }
+                    ui.add_space(8.0);
                     let hv = ease(&ctx, tid.with("x"), hovered, 0.12);
                     if hv > 0.02 {
                         if glyph_button(ui, Glyph::Close, Some(c.muted.gamma_multiply(hv)), "Remove from this output").clicked() {

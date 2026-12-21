@@ -83,6 +83,11 @@ pub struct RouteCfg {
     /// Whether this crosspoint is switched on. `None` (old configs) = on if the gain is above zero.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Effects applied to this crosspoint only (after the channel, before the mix).
+    #[serde(default)]
+    pub fx: Vec<FxCfg>,
+    #[serde(default)]
+    pub fx_on: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -208,7 +213,7 @@ impl Config {
             glass: true,
             channels: vec![ChannelCfg { kind: SourceKind::Capture, device: Some("Mic In (Elgato Wave:3)".into()), ..ChannelCfg::new("mic", "Wave:3 Mic") }],
             mixes: vec![MixCfg { device: Some("Headphones (Elgato Wave:3)".into()), ..MixCfg::new("monitor", "Headphones") }],
-            routes: vec![RouteCfg { channel: "mic".into(), mix: "monitor".into(), gain: 1.0, muted: false, enabled: Some(true) }],
+            routes: vec![RouteCfg { channel: "mic".into(), mix: "monitor".into(), gain: 1.0, muted: false, enabled: Some(true), fx: vec![], fx_on: vec![] }],
         }
     }
 }

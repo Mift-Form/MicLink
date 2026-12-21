@@ -414,7 +414,7 @@ pub fn param_slider(ui: &mut egui::Ui, label: &str, v: &mut f32, min: f32, max: 
         ui.painter().rect_filled(fill, 3.0, color);
         ui.painter().circle_filled(Pos2::new(tx, cy), 6.0 + 2.0 * hover, c.text);
         ui.painter().circle_stroke(Pos2::new(tx, cy), 6.0 + 2.0 * hover, Stroke::new(2.0, color));
-        let txt = if unit.is_empty() { format!("{:.2}", *v) } else if unit == "Hz" && *v >= 1000.0 { format!("{:.1} kHz", *v / 1000.0) } else if unit == "ms" || unit == "Hz" || unit == ":1" { format!("{:.0} {unit}", *v) } else { format!("{:+.1} {unit}", *v) };
+        let txt = if unit.is_empty() { format!("{:.2}", *v) } else if unit == "Hz" && *v >= 1000.0 { format!("{:.1} kHz", *v / 1000.0) } else if unit == ":1" { format!("{:.1}:1", *v) } else if unit == "ms" || unit == "Hz" { format!("{:.0} {unit}", *v) } else { format!("{:+.1} {unit}", *v) };
         ui.allocate_ui_with_layout(Vec2::new(76.0, 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new(txt).size(13.0).monospace()); });
     });
     changed

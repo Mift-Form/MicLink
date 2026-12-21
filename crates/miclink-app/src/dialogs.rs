@@ -412,11 +412,12 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
 
 fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let Some(t) = app.edit_open else { return };
-    let valid = match t { Target::Channel(i) => i < app.cfg.channels.len(), Target::Mix(i) => i < app.cfg.mixes.len() };
+    if let Target::Cell(ci, mi) = t { return draw_cell_editor(app, ctx, pend, ci, mi); }
+    let valid = match t { Target::Channel(i) => i < app.cfg.channels.len(), Target::Mix(i) | Target::Cell(_, i) => i < app.cfg.mixes.len() };
     if !valid { app.edit_open = None; return; }
     let c = pal_of(ctx);
     let dark = ctx.theme() == egui::Theme::Dark;
-    let key = match t { Target::Channel(i) => ("ch", i), Target::Mix(i) => ("mx", i) };
+    let key = match t { Target::Channel(i) => ("ch", i), Target::Mix(i) | Target::Cell(_, i) => ("mx", i) };
     let anim_id = egui::Id::new(("editor_in", key));
     let t_in = appear(ctx, anim_id, 0.2);
 
@@ -428,11 +429,11 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
         resp
     }).inner;
 
-    let strip_level = match t { Target::Channel(i) => *app.peaks.get(&format!("channel:{}", app.cfg.channels[i].id)).unwrap_or(&-90.0), Target::Mix(i) => *app.peaks.get(&format!("mix:{}", app.cfg.mixes[i].id)).unwrap_or(&-90.0) };
+    let strip_level = match t { Target::Channel(i) => *app.peaks.get(&format!("channel:{}", app.cfg.channels[i].id)).unwrap_or(&-90.0), Target::Mix(i) | Target::Cell(_, i) => *app.peaks.get(&format!("mix:{}", app.cfg.mixes[i].id)).unwrap_or(&-90.0) };
     let apps_list: Vec<AppRef> = match t { Target::Channel(i) => app.cfg.channels[i].apps.clone(), _ => vec![] };
     let icon_ids: Vec<Option<TextureId>> = apps_list.iter().map(|a| a.path.clone().and_then(|p| app.icon(ctx, &p))).collect();
     let running: Vec<String> = app.apps_active.iter().chain(app.apps_running.iter()).map(|a| a.exe.clone()).collect();
-    let pending_strip = match t { Target::Channel(i) => app.cfg.channels[i].pending, Target::Mix(i) => app.cfg.mixes[i].pending };
+    let pending_strip = match t { Target::Channel(i) => app.cfg.channels[i].pending, Target::Mix(i) | Target::Cell(_, i) => app.cfg.mixes[i].pending };
 
     let mut close = scrim.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none();
     let mut remove = false;
@@ -442,12 +443,12 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let mut route_dirty = false;
     let App { cfg, engine, in_names, out_names, edit_tab, fx_expanded, .. } = &mut *app;
     let is_category = matches!(t, Target::Channel(i) if cfg.channels[i].cable.is_some() || cfg.channels[i].pending);
-    let first_tab = match t { Target::Channel(_) if is_category => "Apps", Target::Channel(_) => "Source", Target::Mix(_) => "Device" };
+    let first_tab = match t { Target::Channel(_) if is_category => "Apps", Target::Channel(_) => "Source", Target::Mix(_) | Target::Cell(..) => "Device" };
     let (hue, glyph, kind_text) = match t {
         Target::Channel(i) => (tile_hue(i, dark), if is_category { Glyph::Apps } else if cfg.channels[i].kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic }, if is_category { "Category" } else { "Input" }),
-        Target::Mix(i) => (c.text, if cfg.mixes[i].cable.is_some() { Glyph::Apps } else { Glyph::Headphones }, if cfg.mixes[i].cable.is_some() { "Virtual output" } else { "Output" }),
+        Target::Mix(i) | Target::Cell(_, i) => (c.text, if cfg.mixes[i].cable.is_some() { Glyph::Apps } else { Glyph::Headphones }, if cfg.mixes[i].cable.is_some() { "Virtual output" } else { "Output" }),
     };
-    let ink = if matches!(t, Target::Mix(_)) { c.bg } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
+    let ink = if matches!(t, Target::Mix(_) | Target::Cell(..)) { c.bg } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
     let first_icon = icon_ids.first().copied().flatten();
 
     egui::Window::new("editor").title_bar(false).resizable(false).collapsible(false)
@@ -456,7 +457,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
         ui.horizontal_top(|ui| {
             // ================= left: identity
             ui.allocate_ui_with_layout(Vec2::new(300.0, 480.0), Layout::top_down(Align::Min), |ui| {
-                let name = match t { Target::Channel(i) => &mut cfg.channels[i].name, Target::Mix(i) => &mut cfg.mixes[i].name };
+                let name = match t { Target::Channel(i) => &mut cfg.channels[i].name, Target::Mix(i) | Target::Cell(_, i) => &mut cfg.mixes[i].name };
                 if ui.add(egui::TextEdit::singleline(name).desired_width(300.0).font(egui::FontId::proportional(16.0)).margin(egui::Margin::symmetric(12, 8))).changed() { pend.live = true; }
                 caption(ui, kind_text);
                 ui.add_space(22.0);
@@ -494,7 +495,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().id_salt(("editor_scroll", *edit_tab)).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
                     if *edit_tab == 1 {
-                        let (id, fx, fx_on) = match t { Target::Channel(i) => { let c0 = &mut cfg.channels[i]; (c0.id.clone(), &mut c0.fx, &mut c0.fx_on) } Target::Mix(i) => { let m0 = &mut cfg.mixes[i]; (m0.id.clone(), &mut m0.fx, &mut m0.fx_on) } };
+                        let (id, fx, fx_on) = match t { Target::Channel(i) => { let c0 = &mut cfg.channels[i]; (c0.id.clone(), &mut c0.fx, &mut c0.fx_on) } Target::Mix(i) | Target::Cell(_, i) => { let m0 = &mut cfg.mixes[i]; (m0.id.clone(), &mut m0.fx, &mut m0.fx_on) } };
                         add_fx_at = fx_tab(ui, fx, fx_on, engine.as_ref(), t, &id, fx_expanded, dark, pend, &mut err);
                         return;
                     }
@@ -543,7 +544,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                             caption(ui, "Source");
                             if in_combo(ui, "edit_in", &mut ch.kind, &mut ch.device, in_names, out_names) { pend.structural = true; }
                         }
-                        Target::Mix(i) => {
+                        Target::Mix(i) | Target::Cell(_, i) => {
                             let m = &mut cfg.mixes[i];
                             if let Some(cb) = &m.cable {
                                 caption(ui, format!("Virtual output. Apps such as OBS or Discord can record from \"Microphone ({})\".", cb.name));
@@ -569,4 +570,49 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     if let Some(pos) = add_fx_at { pend.popup = Some(Popup::AddEffect(pos)); }
     if remove { pend.remove = Some(t); reset_appear(ctx, anim_id); }
     else if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
+}
+
+/// Effects on one crosspoint of the table (applied to this input -> output path only).
+fn draw_cell_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending, ci: usize, mi: usize) {
+    let t = Target::Cell(ci, mi);
+    let Some((_, id)) = app.target_id(t) else { app.edit_open = None; return };
+    let (Some(chan), Some(mix)) = (app.cfg.channels.get(ci), app.cfg.mixes.get(mi)) else { app.edit_open = None; return };
+    let (chan_name, mix_name) = (chan.name.clone(), mix.name.clone());
+    let c = pal_of(ctx);
+    let dark = ctx.theme() == egui::Theme::Dark;
+    let anim_id = egui::Id::new(("cell_editor_in", ci, mi));
+    let t_in = appear(ctx, anim_id, 0.2);
+    let screen = ctx.content_rect();
+    let scrim = egui::Area::new(egui::Id::new("scrim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+        ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(((if dark { 150.0 } else { 90.0 }) * t_in) as u8));
+        resp
+    }).inner;
+    let mut close = scrim.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none();
+    let mut err: Option<String> = None;
+    let mut add_fx_at: Option<Pos2> = None;
+    let (cid, mid) = (app.cfg.channels[ci].id.clone(), app.cfg.mixes[mi].id.clone());
+    let App { cfg, engine, fx_expanded, .. } = &mut *app;
+    egui::Window::new("cell_editor").title_bar(false).resizable(false).collapsible(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, (1.0 - t_in) * 14.0]).fixed_size([560.0, 520.0]).frame(dialog_frame(&c, t_in)).show(ctx, |ui| {
+        ui.set_opacity(t_in);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Effects on this path").strong().size(18.0));
+                caption(ui, format!("{chan_name}  →  {mix_name}. Only this input going to this output."));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| { if glyph_button(ui, Glyph::Close, None, "Close").clicked() { close = true; } });
+        });
+        let y = ui.cursor().top() + 6.0;
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, c.tile_border));
+        ui.add_space(14.0);
+        egui::ScrollArea::vertical().id_salt(("cell_scroll", ci, mi)).auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(r) = cfg.routes.iter_mut().find(|r| r.channel == cid && r.mix == mid) {
+                add_fx_at = fx_tab(ui, &mut r.fx, &mut r.fx_on, engine.as_ref(), t, &id, fx_expanded, dark, pend, &mut err);
+            }
+        });
+    });
+    if err.is_some() { app.error = err; }
+    if let Some(pos) = add_fx_at { pend.popup = Some(Popup::AddEffect(pos)); }
+    if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
 }

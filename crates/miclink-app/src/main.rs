@@ -25,7 +25,8 @@ use vst3_host::PluginWindow;
 pub enum Popup { Channel(egui::Pos2), Output(egui::Pos2), AddApp(egui::Pos2), AddEffect(egui::Pos2) }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Target { Channel(usize), Mix(usize) }
+pub enum Target { Channel(usize), Mix(usize), /// One crosspoint of the table: (input row, output column).
+    Cell(usize, usize) }
 
 /// Work that must not block the UI (creating a cable takes ~3 s).
 pub enum Job {
@@ -111,7 +112,7 @@ pub fn ensure_matrix(cfg: &mut Config) {
     for c in &cfg.channels {
         for m in &cfg.mixes {
             if !cfg.routes.iter().any(|r| r.channel == c.id && r.mix == m.id) {
-                cfg.routes.push(RouteCfg { channel: c.id.clone(), mix: m.id.clone(), gain: 1.0, muted: false, enabled: Some(false) });
+                cfg.routes.push(RouteCfg { channel: c.id.clone(), mix: m.id.clone(), gain: 1.0, muted: false, enabled: Some(false), fx: vec![], fx_on: vec![] });
             }
         }
     }
@@ -121,7 +122,7 @@ pub fn ensure_matrix(cfg: &mut Config) {
     if let Some(m) = &mut cfg.monitor { if m.mix.as_ref().is_some_and(|id| !ms.contains(id)) { m.mix = None; } }
 }
 
-pub fn kind_of(t: Target) -> StripKind { match t { Target::Channel(_) => StripKind::Channel, Target::Mix(_) => StripKind::Mix } }
+pub fn kind_of(t: Target) -> StripKind { match t { Target::Channel(_) => StripKind::Channel, Target::Mix(_) => StripKind::Mix, Target::Cell(..) => StripKind::Route } }
 
 /// Short friendly name for a device ("Microphone (PRO X 2 LIGHTSPEED)" -> "PRO X 2 LIGHTSPEED").
 pub fn short_name(dev: &str) -> String {
@@ -170,6 +171,7 @@ impl App {
             Ok("output") => app.popup = Some(Popup::Output(egui::pos2(800.0, 150.0))),
             Ok("editor") => { app.edit_open = Some(Target::Channel(1)); }
             Ok("effects") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.fx_expanded.insert(("ch1".into(), 0)); }
+            Ok("cell") => { app.edit_open = Some(Target::Cell(0, 0)); app.fx_expanded.insert(("mic|monitor".into(), 0)); }
             Ok("addfx") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.popup = Some(Popup::AddEffect(egui::pos2(640.0, 640.0))); }
             Ok("settings") => app.settings_open = true,
             Ok("selftest") => {
@@ -318,6 +320,7 @@ impl App {
         };
         for c in &mut self.cfg.channels { let id = c.id.clone(); apply(StripKind::Channel, &id, &mut c.fx); }
         for m in &mut self.cfg.mixes { let id = m.id.clone(); apply(StripKind::Mix, &id, &mut m.fx); }
+        for r in &mut self.cfg.routes { let id = format!("{}|{}", r.channel, r.mix); apply(StripKind::Route, &id, &mut r.fx); }
     }
 
     pub fn save_config(&mut self) {
@@ -406,8 +409,30 @@ impl App {
         }
     }
 
+    /// Engine kind + id of whatever an effect chain belongs to (channel, mix or crosspoint "channel|mix").
+    pub fn target_id(&self, t: Target) -> Option<(StripKind, String)> {
+        match t {
+            Target::Channel(i) => self.cfg.channels.get(i).map(|c| (StripKind::Channel, c.id.clone())),
+            Target::Mix(i) => self.cfg.mixes.get(i).map(|m| (StripKind::Mix, m.id.clone())),
+            Target::Cell(ci, mi) => Some((StripKind::Route, format!("{}|{}", self.cfg.channels.get(ci)?.id, self.cfg.mixes.get(mi)?.id))),
+        }
+    }
+
+    /// The effect list (and on/off flags) stored in the config for a target.
+    pub fn target_fx(&mut self, t: Target) -> Option<(&mut Vec<FxCfg>, &mut Vec<bool>)> {
+        match t {
+            Target::Channel(i) => { let c = self.cfg.channels.get_mut(i)?; Some((&mut c.fx, &mut c.fx_on)) }
+            Target::Mix(i) => { let m = self.cfg.mixes.get_mut(i)?; Some((&mut m.fx, &mut m.fx_on)) }
+            Target::Cell(ci, mi) => {
+                let (cid, mid) = (self.cfg.channels.get(ci)?.id.clone(), self.cfg.mixes.get(mi)?.id.clone());
+                let r = self.cfg.routes.iter_mut().find(|r| r.channel == cid && r.mix == mid)?;
+                Some((&mut r.fx, &mut r.fx_on))
+            }
+        }
+    }
+
     pub fn open_plugin_editor(&mut self, t: Target, idx: usize) {
-        let (kind, id) = match t { Target::Channel(i) => (StripKind::Channel, self.cfg.channels[i].id.clone()), Target::Mix(i) => (StripKind::Mix, self.cfg.mixes[i].id.clone()) };
+        let Some((kind, id)) = self.target_id(t) else { return };
         let Some(plugin) = self.engine.as_ref().and_then(|h| h.fx_plugin(kind, &id, idx)) else { self.error = Some("plugin not loaded".into()); return };
         let link = plugin.lock().ok().and_then(|p| p.control_link()).map(|l| (l, format!("{id} VST3")));
         let mut w = PluginWindow::with_link(plugin, link);
@@ -419,6 +444,7 @@ impl App {
         let cable = match t {
             Target::Channel(i) if i < self.cfg.channels.len() => { let c = self.cfg.channels.remove(i); c.cable }
             Target::Mix(i) if i < self.cfg.mixes.len() => { let m = self.cfg.mixes.remove(i); m.cable }
+            Target::Cell(..) => None,
             _ => None,
         };
         self.fx_open = None; self.edit_open = None;
@@ -438,12 +464,13 @@ impl App {
     /// Add an effect to the strip being edited (live, plugins keep their state) and open its card.
     fn add_effect_to_target(&mut self, fx: FxCfg) {
         let Some(t) = self.edit_open else { return };
-        let (kind, id) = match t { Target::Channel(i) if i < self.cfg.channels.len() => (StripKind::Channel, self.cfg.channels[i].id.clone()), Target::Mix(i) if i < self.cfg.mixes.len() => (StripKind::Mix, self.cfg.mixes[i].id.clone()), _ => return };
+        let Some((kind, id)) = self.target_id(t) else { return };
         if let Some(h) = self.engine.as_ref() { if let Err(e) = h.fx_add(kind, &id, &fx) { self.error = Some(e.to_string()); return; } }
-        let (list, on) = match t { Target::Channel(i) => { let c = &mut self.cfg.channels[i]; (&mut c.fx, &mut c.fx_on) } Target::Mix(i) => { let m = &mut self.cfg.mixes[i]; (&mut m.fx, &mut m.fx_on) } };
+        let Some((list, on)) = self.target_fx(t) else { return };
         list.push(fx);
         on.resize(list.len(), true);
-        self.fx_expanded.insert((id, list.len() - 1));
+        let idx = list.len() - 1;
+        self.fx_expanded.insert((id, idx));
         self.save = true;
     }
 

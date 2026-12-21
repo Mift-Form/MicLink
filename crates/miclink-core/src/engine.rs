@@ -38,7 +38,7 @@ struct Strip {
     dropped: AtomicU64,
     chain: Mutex<Vec<Box<dyn Effect>>>,
 }
-struct Route { channel: String, mix: String, gain: AF, muted: AtomicBool, blocked: bool }
+struct Route { channel: String, mix: String, gain: AF, muted: AtomicBool, blocked: bool, rate: u32, chain: Mutex<Vec<Box<dyn Effect>>> }
 struct Monitor { mix: AtomicUsize, volume: AF, muted: AtomicBool, peak: AF }
 
 struct Shared {
@@ -49,7 +49,8 @@ struct Shared {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StripKind { Channel, Mix }
+pub enum StripKind { Channel, Mix, /// One crosspoint; its id is "<channel id>|<mix id>".
+    Route }
 
 #[derive(Clone, Debug)]
 pub struct Meter { pub kind: &'static str, pub id: String, pub peak_db: f32, pub xruns: u64 }
@@ -119,12 +120,13 @@ impl Engine {
             mixes.push(Strip { id: m.id.clone(), rate: op.outs[i].1, volume: AF::new(m.volume), muted: m.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&m.fx, &m.fx_on, op.outs[i].1, &format!("mix '{}'", m.id))?) });
         }
         // Feedback guard: a loopback channel capturing device D must never feed a mix that plays on D.
-        let routes: Vec<Route> = cfg.routes.iter().map(|r| {
+        let routes: Vec<Route> = cfg.routes.iter().map(|r| -> anyhow::Result<Route> {
             let ci = cfg.channels.iter().position(|c| c.id == r.channel).unwrap();
             let mi = cfg.mixes.iter().position(|m| m.id == r.mix).unwrap();
             let blocked = cfg.channels[ci].kind == SourceKind::Loopback && op.ins[ci].3 == op.outs[mi].3;
-            Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: (r.muted || r.enabled.unwrap_or(r.gain > 0.0) == false).into(), blocked }
-        }).collect();
+            let chain = build_chain(&r.fx, &r.fx_on, op.outs[mi].1, &format!("crosspoint {} -> {}", r.channel, r.mix))?;
+            Ok(Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: (r.muted || r.enabled.unwrap_or(r.gain > 0.0) == false).into(), blocked, rate: op.outs[mi].1, chain: Mutex::new(chain) })
+        }).collect::<anyhow::Result<Vec<_>>>()?;
         let mon_idx = cfg.monitor.as_ref().and_then(|m| m.mix.as_ref()).and_then(|id| cfg.mixes.iter().position(|x| &x.id == id)).unwrap_or(NO_MIX);
         let monitor = Monitor {
             mix: AtomicUsize::new(mon_idx),
@@ -164,7 +166,15 @@ impl EngineHandle {
     fn mx(&self, id: &str) -> anyhow::Result<&Strip> {
         self.shared.mixes.iter().find(|s| s.id == id).ok_or_else(|| anyhow::anyhow!("unknown mix '{id}'"))
     }
-    fn strip(&self, k: StripKind, id: &str) -> anyhow::Result<&Strip> { match k { StripKind::Channel => self.ch(id), StripKind::Mix => self.mx(id) } }
+    fn strip(&self, k: StripKind, id: &str) -> anyhow::Result<&Strip> { match k { StripKind::Channel => self.ch(id), StripKind::Mix => self.mx(id), StripKind::Route => anyhow::bail!("a crosspoint is not a strip") } }
+    /// The FX chain (and its sample rate) of a channel, a mix or a single crosspoint.
+    fn chain_ref(&self, k: StripKind, id: &str) -> anyhow::Result<(&Mutex<Vec<Box<dyn Effect>>>, u32)> {
+        match k {
+            StripKind::Channel => { let s = self.ch(id)?; Ok((&s.chain, s.rate)) }
+            StripKind::Mix => { let s = self.mx(id)?; Ok((&s.chain, s.rate)) }
+            StripKind::Route => { let (c, m) = id.split_once('|').ok_or_else(|| anyhow::anyhow!("bad crosspoint id '{id}'"))?; let r = self.rt(c, m)?; Ok((&r.chain, r.rate)) }
+        }
+    }
     fn rt(&self, ch: &str, mix: &str) -> anyhow::Result<&Route> {
         self.shared.routes.iter().find(|r| r.channel == ch && r.mix == mix)
             .ok_or_else(|| anyhow::anyhow!("no route {ch} -> {mix}"))
@@ -193,36 +203,36 @@ impl EngineHandle {
 
     // ---- live FX editing (no restart; plugins keep their state)
     pub fn fx_add(&self, k: StripKind, id: &str, cfg: &FxCfg) -> anyhow::Result<()> {
-        let s = self.strip(k, id)?;
-        let fx = build_effect(cfg, s.rate as f32)?; // heavy work (plugin load) outside the lock
-        s.chain.lock().unwrap().push(fx);
+        let s = self.chain_ref(k, id)?;
+        let fx = build_effect(cfg, s.1 as f32)?; // heavy work (plugin load) outside the lock
+        s.0.lock().unwrap().push(fx);
         Ok(())
     }
     pub fn fx_remove(&self, k: StripKind, id: &str, index: usize) -> anyhow::Result<()> {
-        let s = self.strip(k, id)?;
-        let old = { let mut c = s.chain.lock().unwrap(); (index < c.len()).then(|| c.remove(index)) };
+        let s = self.chain_ref(k, id)?;
+        let old = { let mut c = s.0.lock().unwrap(); (index < c.len()).then(|| c.remove(index)) };
         drop(old); // teardown off the audio thread
         Ok(())
     }
     pub fn fx_replace(&self, k: StripKind, id: &str, index: usize, cfg: &FxCfg) -> anyhow::Result<()> {
-        let s = self.strip(k, id)?;
-        let mut fx = build_effect(cfg, s.rate as f32)?;
-        let old = { let mut c = s.chain.lock().unwrap(); if index < c.len() { fx.set_enabled(c[index].enabled()); Some(std::mem::replace(&mut c[index], fx)) } else { None } };
+        let s = self.chain_ref(k, id)?;
+        let mut fx = build_effect(cfg, s.1 as f32)?;
+        let old = { let mut c = s.0.lock().unwrap(); if index < c.len() { fx.set_enabled(c[index].enabled()); Some(std::mem::replace(&mut c[index], fx)) } else { None } };
         drop(old);
         Ok(())
     }
     /// Switch one effect on or off (bypass) while audio runs.
     pub fn fx_set_enabled(&self, k: StripKind, id: &str, index: usize, on: bool) -> anyhow::Result<()> {
-        let s = self.strip(k, id)?;
-        if let Some(e) = s.chain.lock().unwrap().get_mut(index) { e.set_enabled(on); }
+        let s = self.chain_ref(k, id)?;
+        if let Some(e) = s.0.lock().unwrap().get_mut(index) { e.set_enabled(on); }
         Ok(())
     }
     /// Serialized state of each effect in the chain (`Some` for plugins that have state).
     pub fn fx_states(&self, k: StripKind, id: &str) -> Vec<Option<Vec<u8>>> {
-        match self.strip(k, id) { Ok(s) => s.chain.lock().unwrap().iter_mut().map(|e| e.save_state()).collect(), Err(_) => vec![] }
+        match self.chain_ref(k, id) { Ok(s) => s.0.lock().unwrap().iter_mut().map(|e| e.save_state()).collect(), Err(_) => vec![] }
     }
     pub fn fx_plugin(&self, k: StripKind, id: &str, index: usize) -> Option<Arc<Mutex<vst3_host::Plugin>>> {
-        self.strip(k, id).ok()?.chain.lock().ok()?.get(index)?.vst3_plugin()
+        self.chain_ref(k, id).ok()?.0.lock().ok()?.get(index)?.vst3_plugin()
     }
 
     /// Peak since last call (peak-hold reset) plus drop/underrun counters. The monitor appears as kind "monitor".
@@ -346,6 +356,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<Vec<cpal:
                     rd.read(t);
                     if rd.underruns > *last_ur { strip.dropped.fetch_add(rd.underruns - *last_ur, Relaxed); *last_ur = rd.underruns; }
                     let route = &sh2.routes[*ri];
+                    if let Ok(mut ch) = route.chain.try_lock() { for e in ch.iter_mut() { e.process(t); } } // effects on this crosspoint only
                     let target = if route.muted.load(Relaxed) || route.blocked { 0.0 } else { route.gain.get() };
                     apply_ramp(t, &mut route_gain_prev[k], target);
                     for (d, s) in mix.iter_mut().zip(t.iter()) { *d += *s; }

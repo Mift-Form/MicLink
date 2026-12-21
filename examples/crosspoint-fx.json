@@ -1,0 +1,5 @@
+{"channels":[{"id":"sys","name":"System","kind":"loopback","device":"System (Elgato Virtual Audio)"}],
+ "mixes":[{"id":"plain","name":"Plain","device":"Browser (Elgato Virtual Audio)"},
+          {"id":"quiet","name":"With path effect","device":"Game (Elgato Virtual Audio)"}],
+ "routes":[{"channel":"sys","mix":"plain","gain":1.0,"enabled":true},
+           {"channel":"sys","mix":"quiet","gain":1.0,"enabled":true,"fx":[{"type":"gain","db":-20.0}],"fx_on":[true]}]}
