@@ -190,7 +190,9 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let cfg: Config = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        take_full_chains(&mut json);
+        let cfg: Config = serde_json::from_value(json)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -199,7 +201,7 @@ impl Config {
         if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }
         // write a new file, then swap it in: a crash or power cut midway must never leave a truncated setup behind
         let tmp = path.with_extension("json.tmp");
-        { use std::io::Write; let mut f = std::fs::File::create(&tmp)?; f.write_all(serde_json::to_string_pretty(self)?.as_bytes())?; f.sync_all()?; }
+        { use std::io::Write; let mut f = std::fs::File::create(&tmp)?; let mut json = serde_json::to_value(self)?; hide_new_effects(&mut json); f.write_all(serde_json::to_string_pretty(&json)?.as_bytes())?; f.sync_all()?; }
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -233,6 +235,26 @@ impl Config {
     }
 }
 
+/// Every object holding an effect chain: channels, outputs and crosspoints.
+fn strips(json: &mut serde_json::Value) -> impl Iterator<Item = &mut serde_json::Map<String, serde_json::Value>> {
+    json.as_object_mut().into_iter().flat_map(|o| o.iter_mut()).filter(|(k, _)| matches!(k.as_str(), "channels" | "mixes" | "routes"))
+        .filter_map(|(_, v)| v.as_array_mut()).flatten().filter_map(|s| s.as_object_mut())
+}
+
+/// MicLink 0.2.x rejects the whole file (and starts over) if it meets an effect type it does not know. So a chain with
+/// VST2 plugins is written twice: `fx` with what old versions understand, `fx_full` with everything.
+fn hide_new_effects(json: &mut serde_json::Value) {
+    for s in strips(json) {
+        let Some(full) = s.get("fx").and_then(|f| f.as_array()).cloned() else { continue };
+        let known: Vec<_> = full.iter().filter(|f| f["type"] != "vst2").cloned().collect();
+        if known.len() != full.len() { s.insert("fx".into(), known.into()); s.insert("fx_full".into(), full.into()); }
+    }
+}
+
+fn take_full_chains(json: &mut serde_json::Value) {
+    for s in strips(json) { if let Some(full) = s.remove("fx_full") { s.insert("fx".into(), full); } }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +267,22 @@ mod tests {
         let l = Config::load(&p).unwrap();
         assert_eq!(l.routes.len(), 1);
     }
+    #[test]
+    fn vst2_is_hidden_from_old_versions_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.json");
+        let mut c = Config::wave3_default();
+        c.channels[0].fx = vec![FxCfg::Gain { db: 1.0 }, FxCfg::plugin(Format::Vst2, "x.dll".into()), FxCfg::Gain { db: 2.0 }];
+        c.channels[0].fx_on = vec![true, false, true];
+        c.save(&p).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["channels"][0]["fx"].as_array().unwrap().len(), 2);
+        assert!(raw["channels"][0]["fx"].to_string().find("vst2").is_none());
+        let back = Config::load(&p).unwrap();
+        assert!(matches!(back.channels[0].fx[1], FxCfg::Vst2 { .. }) && back.channels[0].fx.len() == 3);
+        assert_eq!(back.channels[0].fx_on, vec![true, false, true]);
+    }
+
     #[test]
     fn rejects_bad_route() {
         let mut c = Config::wave3_default();
