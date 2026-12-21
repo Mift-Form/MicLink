@@ -124,6 +124,20 @@ pub fn ensure_matrix(cfg: &mut Config) {
 pub fn kind_of(t: Target) -> StripKind { match t { Target::Channel(_) => StripKind::Channel, Target::Mix(_) => StripKind::Mix, Target::Cell(..) => StripKind::Route } }
 
 /// Short friendly name for a device ("Microphone (PRO X 2 LIGHTSPEED)" -> "PRO X 2 LIGHTSPEED").
+/// Keep the last 8 distinct copies of the saved setup next to it, so no version change or bug can lose it.
+fn backup_config(path: &std::path::Path) {
+    let Some(dir) = path.parent() else { return };
+    let Ok(cur) = std::fs::read(path) else { return };
+    let mut backups: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("config.backup-"))).collect();
+    backups.sort();
+    if backups.last().is_some_and(|l| std::fs::read(l).ok().as_deref() == Some(cur.as_slice())) { return; }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = std::fs::write(dir.join(format!("config.backup-{secs}.json")), &cur);
+    backups.push(dir.join(format!("config.backup-{secs}.json")));
+    while backups.len() > 8 { let _ = std::fs::remove_file(backups.remove(0)); }
+}
+
 pub fn short_name(dev: &str) -> String {
     match (dev.find('('), dev.rfind(')')) { (Some(a), Some(b)) if b > a + 1 => dev[a + 1..b].to_string(), _ => dev.to_string() }
 }
@@ -132,6 +146,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&cc.egui_ctx);
         let path = Config::default_path();
+        if std::env::var_os("MICLINK_CONFIG").is_none() { backup_config(&path); }
         // Never silently overwrite a setup we could not read: keep a copy and say so.
         let mut load_err: Option<String> = None;
         let mut cfg = match Config::load(&path) {
