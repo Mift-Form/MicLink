@@ -214,7 +214,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
         let body_top = full.top() + TITLE_H;
         let side = Rect::from_min_max(Pos2::new(full.left(), body_top), Pos2::new(full.left() + SIDEBAR_W, full.bottom()));
         ui.painter().rect_filled(side, 0.0, c.sidebar);
-        title_bar(ui, title);
+        title_bar(ui, title, app.logo.id());
         ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(Vec2::new(8.0, 16.0))), |ui| sidebar(app, ui, pend));
 
         let main = Rect::from_min_max(Pos2::new(full.left() + SIDEBAR_W + 24.0, body_top + 18.0), Pos2::new(full.right() - 24.0, full.bottom() - 12.0));
@@ -238,15 +238,14 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
 const TITLE_H: f32 = 38.0;
 
 /// Our own window title bar: app mark + name, drag area (double-click maximises), and the three window buttons.
-fn title_bar(ui: &mut egui::Ui, rect: Rect) {
+fn title_bar(ui: &mut egui::Ui, rect: Rect, logo: egui::TextureId) {
     let c = p(ui);
     let ctx = ui.ctx().clone();
     ui.painter().rect_filled(rect, 0.0, c.sidebar);
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, c.tile_border));
     // mark + name
-    let mark = Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(20.0));
-    ui.painter().rect_filled(mark, 6.0, c.accent);
-    glyph_at(ui, mark.center(), Glyph::Mic, if ui.visuals().dark_mode { Color32::from_rgb(0x0B, 0x12, 0x20) } else { Color32::WHITE });
+    let mark = Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(22.0));
+    crate::theme::paint_texture(ui.painter(), logo, mark);
     ui.painter().text(rect.left_center() + Vec2::new(46.0, 0.0), egui::Align2::LEFT_CENTER, "MicLink", egui::FontId::proportional(13.0), c.text);
 
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));

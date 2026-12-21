@@ -102,6 +102,8 @@ pub struct App {
     pub reserved: HashSet<String>,
     /// effect cards currently expanded: (strip id, index)
     pub fx_expanded: HashSet<(String, usize)>,
+    /// The MicLink logo (title bar).
+    pub logo: egui::TextureHandle,
     pub sys_check: std::time::Instant,
 }
 
@@ -153,11 +155,12 @@ impl App {
         let (upd_check, rx) = mpsc::channel::<()>();
         spawn_updater(upd.clone(), rx, cfg.auto_update && std::env::var_os("MICLINK_NO_UPDATE").is_none(), cc.egui_ctx.clone());
         let (jobs_tx, jobs_rx) = mpsc::channel();
+        let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../../../assets/icon_64.rgba")), egui::TextureOptions::LINEAR);
         let mut app = App {
             cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0,
             in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None, edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, busy: 0, unavailable: HashSet::new(),
-            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(),
+            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo,
             sys_check: std::time::Instant::now(),
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
@@ -567,7 +570,7 @@ fn spawn_updater(state: Arc<Mutex<(String, Option<String>)>>, rx: mpsc::Receiver
 
 fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_decorations(false).with_inner_size([1360.0, 760.0]).with_min_inner_size([980.0, 520.0]).with_title("MicLink"),
+        viewport: egui::ViewportBuilder::default().with_decorations(false).with_icon(egui::IconData { rgba: include_bytes!("../../../assets/icon_256.rgba").to_vec(), width: 256, height: 256 }).with_inner_size([1360.0, 760.0]).with_min_inner_size([980.0, 520.0]).with_title("MicLink"),
         ..Default::default()
     };
     eframe::run_native("MicLink", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

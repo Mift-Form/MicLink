@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="MicLink">
+  <rect width="256" height="256" rx="58" fill="#3B6EF5"/>
+  <rect x="100" y="38" width="56" height="98" rx="28" fill="#fff"/>
+  <g fill="none" stroke="#fff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 76.4 120 A 52 52 0 0 0 179.6 120"/>
+    <path d="M 128 156 V 178 L 88 206 M 128 178 L 168 206"/>
+  </g>
+  <circle cx="84" cy="210" r="15" fill="#fff"/>
+  <circle cx="172" cy="210" r="15" fill="#fff"/>
+</svg>

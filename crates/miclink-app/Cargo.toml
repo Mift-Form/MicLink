@@ -16,3 +16,10 @@ miclink-core = { path = "../miclink-core" }
 vst3-host = "0.12"
 windows = { version = "0.101.0", features = ["Win32_Graphics_Dwm", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_UI_Controls"] }
 winreg = "0.56.0"
+
+[dev-dependencies]
+ico = "0.6.0"
+tiny-skia = "0.12.0"
+
+[build-dependencies]
+embed-resource = "3.0.12"
