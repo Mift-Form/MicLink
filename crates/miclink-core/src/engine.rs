@@ -58,6 +58,8 @@ pub struct Meter { pub kind: &'static str, pub id: String, pub peak_db: f32, pub
 pub struct Engine;
 
 pub struct EngineHandle {
+    /// Strips whose device could not be opened (e.g. a virtual cable still re-attaching); the rest keeps running.
+    pub failures: Vec<String>,
     shared: Arc<Shared>,
     mix_ids: Vec<String>,
     stop: Option<mpsc::Sender<()>>,
@@ -138,14 +140,14 @@ impl Engine {
         let mix_ids = cfg.mixes.iter().map(|m| m.id.clone()).collect();
 
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<String>, String>>();
         let cfg = cfg.clone();
         let sh = shared.clone();
         // cpal streams live and die on this thread.
         let join = std::thread::Builder::new().name("miclink-engine".into()).spawn(move || {
             match build(&cfg, &sh, op) {
-                Ok(streams) => {
-                    let _ = ready_tx.send(Ok(()));
+                Ok((streams, failures)) => {
+                    let _ = ready_tx.send(Ok(failures));
                     let _ = stop_rx.recv();
                     drop(streams);
                 }
@@ -153,7 +155,7 @@ impl Engine {
             }
         })?;
         match ready_rx.recv()? {
-            Ok(()) => Ok(EngineHandle { shared, mix_ids, stop: Some(stop_tx), join: Some(join) }),
+            Ok(failures) => Ok(EngineHandle { failures, shared, mix_ids, stop: Some(stop_tx), join: Some(join) }),
             Err(e) => { let _ = join.join(); anyhow::bail!(e) }
         }
     }
@@ -261,7 +263,8 @@ fn err_cb(who: String) -> impl FnMut(cpal::Error) + Send + 'static {
 
 struct ChanOut { prod: Producer<f32> }
 
-fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<Vec<cpal::Stream>> {
+fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal::Stream>, Vec<String>)> {
+    let mut failures: Vec<String> = vec![];
     let (ins, outs) = (&op.ins, &op.outs);
 
     // One ring per route.
@@ -331,9 +334,10 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<Vec<cpal:
             SourceKind::Capture => ins[ci].0.default_input_config()?.into(),
             SourceKind::Loopback => ins[ci].0.default_output_config()?.into(),
         };
-        let s = ins[ci].0.build_input_stream(conf, cb, err_cb(format!("channel '{}'", c.id)), None)
-            .map_err(|e| anyhow::anyhow!("channel '{}': cannot open device: {e}", c.id))?;
-        streams.push(s);
+        match ins[ci].0.build_input_stream(conf, cb, err_cb(format!("channel '{}'", c.id)), None) {
+            Ok(s) => streams.push(s),
+            Err(e) => failures.push(format!("channel '{}': cannot open device: {e}", c.id)),
+        }
     }
 
     for (mi, m) in cfg.mixes.iter().enumerate() {
@@ -377,9 +381,10 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<Vec<cpal:
             }
         };
         let conf: cpal::StreamConfig = outs[mi].0.default_output_config()?.into();
-        let s = outs[mi].0.build_output_stream(conf, cb, err_cb(format!("mix '{}'", m.id)), None)
-            .map_err(|e| anyhow::anyhow!("mix '{}': cannot open device: {e}", m.id))?;
-        streams.push(s);
+        match outs[mi].0.build_output_stream(conf, cb, err_cb(format!("mix '{}'", m.id)), None) {
+            Ok(s) => streams.push(s),
+            Err(e) => failures.push(format!("mix '{}': cannot open device: {e}", m.id)),
+        }
     }
 
     if let Some((dev, _, nch)) = &op.mon {
@@ -408,12 +413,15 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<Vec<cpal:
             }
         };
         let conf: cpal::StreamConfig = dev.default_output_config()?.into();
-        streams.push(dev.build_output_stream(conf, cb, err_cb("monitor".into()), None).map_err(|e| anyhow::anyhow!("monitor: cannot open device: {e}"))?);
+        match dev.build_output_stream(conf, cb, err_cb("monitor".into()), None) {
+            Ok(s) => streams.push(s),
+            Err(e) => failures.push(format!("monitor: cannot open device: {e}")),
+        }
     }
 
     // Start outputs first so they are ready to pull when inputs begin to push.
-    for s in streams.iter().rev() { s.play()?; }
-    Ok(streams)
+    for s in streams.iter().rev() { if let Err(e) = s.play() { failures.push(format!("cannot start a stream: {e}")); } }
+    Ok((streams, failures))
 }
 
 fn peak_of(b: &[f32]) -> f32 { b.iter().fold(0.0f32, |m, x| m.max(x.abs())) }

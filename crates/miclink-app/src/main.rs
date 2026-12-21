@@ -18,7 +18,6 @@ use miclink_core::{autostart, devices, Engine, EngineHandle};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
-use vst3_host::PluginWindow;
 
 /// A small floating menu anchored at a point (create channel, create output, add app).
 #[derive(Clone, Copy, PartialEq)]
@@ -76,7 +75,6 @@ pub struct App {
     pub in_names: Vec<String>,
     pub out_names: Vec<String>,
     pub plugins: Vec<PluginEntry>,
-    pub editors: Vec<PluginWindow>,
     pub autostart: bool,
     pub fx_open: Option<Target>,
     pub edit_open: Option<Target>,
@@ -104,6 +102,12 @@ pub struct App {
     pub fx_expanded: HashSet<(String, usize)>,
     /// The MicLink logo (title bar).
     pub logo: egui::TextureHandle,
+    /// When some device failed to open (e.g. a cable re-attaching), try again shortly instead of giving up.
+    pub retry_at: Option<std::time::Instant>,
+    /// Test hook (MICLINK_PREVIEW=vst3flow): scripted plugin actions, logged to stderr.
+    pub script: Option<(std::time::Instant, u32)>,
+    pub script_log: u64,
+    pub retries: u32,
     pub sys_check: std::time::Instant,
 }
 
@@ -173,9 +177,9 @@ impl App {
         let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../../../assets/icon_64.rgba")), egui::TextureOptions::LINEAR);
         let mut app = App {
             cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0,
-            in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None, edit_open: None, settings_open: false,
+            in_names, out_names, plugins: vst3::scan(), autostart: autostart::is_enabled(), fx_open: None, edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, busy: 0, unavailable: HashSet::new(),
-            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo,
+            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, script: None, script_log: 99,
             sys_check: std::time::Instant::now(),
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
@@ -187,6 +191,7 @@ impl App {
             Ok("editor") => { app.edit_open = Some(Target::Channel(1)); }
             Ok("effects") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.fx_expanded.insert(("ch1".into(), 0)); }
             Ok("cell") => { app.edit_open = Some(Target::Cell(0, 0)); app.fx_expanded.insert(("mic|monitor".into(), 0)); }
+            Ok("vst3flow") => { app.script = Some((std::time::Instant::now(), 0)); }
             Ok("addfx") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.popup = Some(Popup::AddEffect(egui::pos2(640.0, 640.0))); }
             Ok("settings") => app.settings_open = true,
             Ok("selftest") => {
@@ -347,7 +352,7 @@ impl App {
 
     pub fn restart_engine(&mut self) {
         self.restart = false;
-        self.editors.clear();
+        miclink_core::vst3::close_editors();
         self.sync_states();
         if let Some(h) = self.engine.take() { h.stop(); }
         ensure_matrix(&mut self.cfg);
@@ -369,7 +374,12 @@ impl App {
         if let Some(mon) = &ecfg.monitor { if devices::find(mon.device.as_deref(), true).is_err() { ecfg.monitor = None; } }
         ecfg.routes.retain(|r| ecfg.channels.iter().any(|c| c.id == r.channel) && ecfg.mixes.iter().any(|m| m.id == r.mix));
         match Engine::start(&ecfg) {
-            Ok(h) => { self.engine = Some(h); self.error = None; }
+            Ok(h) => {
+                if h.failures.is_empty() { self.retries = 0; self.retry_at = None; self.error = None; }
+                else if self.retries < 6 { self.retries += 1; self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(1500)); self.error = None; }
+                else { self.error = Some(h.failures.join("; ")); self.retry_at = None; }
+                self.engine = Some(h);
+            }
             Err(e) => self.error = Some(format!("{e:#}")),
         }
         let _ = self.persistable().save(&self.path);
@@ -394,6 +404,25 @@ impl App {
             self.sys_check = std::time::Instant::now();
             theme::set_reduced_motion(!system::animations_enabled());
         }
+    }
+
+    /// Scripted VST3 lifecycle for crash hunting: add, editor, close, rebuild, bypass, remove.
+    fn run_script(&mut self) {
+        let Some((t0, step)) = self.script else { return };
+        let secs = t0.elapsed().as_secs();
+        let path = r"C:\Program Files\Common Files\VST3\Elgato\ElgatoEq.vst3".to_string();
+        if step != 99 { let n = self.cfg.channels.first().map(|c| c.fx.len()).unwrap_or(0); if secs % 2 == 0 && self.script_log != secs { self.script_log = secs; eprintln!("t={secs}s step={step} fx_in_cfg={n} engine={}", self.engine.is_some()); } }
+        let next = match (step, secs) {
+            (0, 4..) => { eprintln!("STEP 1 add VST3"); self.edit_open = Some(Target::Channel(0)); self.add_effect_to_target(FxCfg::Vst3 { path, state: None }); 1 }
+            (1, 8..) => { eprintln!("STEP 2 open plugin editor"); let n = self.cfg.channels[0].fx.len() - 1; self.open_plugin_editor(Target::Channel(0), n); 2 }
+            (2, 13..) => { eprintln!("STEP 3 close editor window"); miclink_core::vst3::close_editors(); 3 }
+            (3, 15..) => { eprintln!("STEP 4 rebuild engine (restore plugin state)"); self.restart = true; 4 }
+            (4, 20..) => { eprintln!("STEP 5 bypass off/on"); if let Some(h) = self.engine.as_ref() { let n = self.cfg.channels[0].fx.len() - 1; let _ = h.fx_set_enabled(StripKind::Channel, "mic", n, false); let _ = h.fx_set_enabled(StripKind::Channel, "mic", n, true); } 5 }
+            (5, 23..) => { eprintln!("STEP 6 remove effect"); let n = self.cfg.channels[0].fx.len() - 1; self.cfg.channels[0].fx.remove(n); if let Some(h) = self.engine.as_ref() { let _ = h.fx_remove(StripKind::Channel, "mic", n); } 6 }
+            (6, 26..) => { eprintln!("STEP 7 done, no crash"); std::process::exit(0); }
+            _ => step,
+        };
+        self.script = Some((t0, next));
     }
 
     pub fn refresh_apps(&mut self) {
@@ -439,9 +468,9 @@ impl App {
     pub fn open_plugin_editor(&mut self, t: Target, idx: usize) {
         let Some((kind, id)) = self.target_id(t) else { return };
         let Some(plugin) = self.engine.as_ref().and_then(|h| h.fx_plugin(kind, &id, idx)) else { self.error = Some("plugin not loaded".into()); return };
-        let link = plugin.lock().ok().and_then(|p| p.control_link()).map(|l| (l, format!("{id} VST3")));
-        let mut w = PluginWindow::with_link(plugin, link);
-        match w.open() { Ok(()) => self.editors.push(w), Err(e) => self.error = Some(format!("editor: {e}")) }
+        let _ = plugin;
+        // The plugin editor window is switched off for now: opening it hangs or crashes the app (under investigation).
+        self.error = Some("The plugin editor window is temporarily unavailable. The plugin itself works.".into());
     }
 
     /// Remove a channel or output; its cable goes with it and its apps return to the default output.
@@ -510,7 +539,7 @@ impl App {
         if let Some(po) = p.popup { self.popup = Some(po); self.create_query.clear(); self.app_query.clear(); self.apps_refreshed = None; }
         if p.router_dirty { self.router_dirty = true; }
         if p.live { self.save = true; }
-        if p.structural { self.restart = true; }
+        if p.structural { self.restart = true; self.retries = 0; }
     }
 }
 
@@ -525,18 +554,18 @@ impl eframe::App for App {
         self.sync_window_effects(&ctx);
         self.drain_jobs();
         self.poll_meters();
-        for w in &self.editors { let _ = w.service_platform_events(); }
-        self.editors.retain_mut(|w| { if w.closed_by_user() { w.close(); false } else { true } });
         if self.last_state_sync.elapsed().as_secs() >= 5 && self.cfg.channels.iter().map(|c| &c.fx).chain(self.cfg.mixes.iter().map(|m| &m.fx)).flatten().any(|f| matches!(f, FxCfg::Vst3 { .. })) {
             self.save_config();
         }
 
+        self.run_script();
         if self.selftest.is_some_and(|t| t.elapsed().as_secs() > 18) && !self.cfg.channels.is_empty() { self.selftest = None; self.remove_target(Target::Channel(0)); }
         let mut pend = Pending::default();
         views::draw(self, ui, &mut pend);
         dialogs::draw(self, &ctx, &mut pend);
         self.apply(pend);
 
+        if self.retry_at.is_some_and(|t| std::time::Instant::now() >= t) { self.retry_at = None; self.restart = true; }
         if self.restart { self.restart_engine(); }
         else if self.save && !ctx.input(|i| i.pointer.any_down()) { self.save_config(); }
         if self.router_dirty && self.engine.is_some() { self.update_router(); }

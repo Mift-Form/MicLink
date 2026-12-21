@@ -20,4 +20,6 @@ winreg = "0.56.0"
 zip = "9.10.0"
 
 [dev-dependencies]
+base64 = "0.23.1"
 tempfile = "3.27.0"
+vst3-host = "0.12.0"
