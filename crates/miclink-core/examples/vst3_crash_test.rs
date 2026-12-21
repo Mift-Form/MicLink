@@ -4,7 +4,24 @@ use miclink_core::dsp::Effect;
 use miclink_core::vst3::Vst3Fx;
 use std::time::{Duration, Instant};
 
+unsafe extern "system" fn veh(info: *mut windows::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+    unsafe {
+        let rec = &*(*info).ExceptionRecord;
+        if rec.ExceptionCode.0 as u32 == 0xC0000005 {
+            let addr = rec.ExceptionAddress as usize;
+            let mut h = windows::Win32::Foundation::HMODULE::default();
+            let _ = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(addr as *const u16), &mut h);
+            let mut buf = [0u16; 400];
+            let n = GetModuleFileNameW(Some(h), &mut buf) as usize;
+            eprintln!("ACCESS VIOLATION in {} +0x{:x} (thread {:?}), reading/writing 0x{:x}", String::from_utf16_lossy(&buf[..n]), addr - h.0 as usize, std::thread::current().name(), rec.ExceptionInformation[1]);
+        }
+    }
+    0
+}
+
 fn main() {
+    unsafe { windows::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(veh)); }
     if std::env::var_os("STA").is_some() {
         // the app main thread is a COM single-threaded apartment (winit/OLE): do the same here
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }

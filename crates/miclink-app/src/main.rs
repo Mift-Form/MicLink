@@ -191,6 +191,7 @@ impl App {
             Ok("editor") => { app.edit_open = Some(Target::Channel(1)); }
             Ok("effects") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.fx_expanded.insert(("ch1".into(), 0)); }
             Ok("cell") => { app.edit_open = Some(Target::Cell(0, 0)); app.fx_expanded.insert(("mic|monitor".into(), 0)); }
+            Ok("vst3ui") => { app.edit_open = Some(Target::Channel(0)); app.edit_tab = 1; app.add_effect_to_target(FxCfg::Vst3 { path: r"C:\Program Files\Common Files\VST3\Elgato\ElgatoEq.vst3".to_string(), state: None }); }
             Ok("vst3flow") => { app.script = Some((std::time::Instant::now(), 0)); }
             Ok("addfx") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.popup = Some(Popup::AddEffect(egui::pos2(640.0, 640.0))); }
             Ok("settings") => app.settings_open = true,
@@ -414,7 +415,7 @@ impl App {
         if step != 99 { let n = self.cfg.channels.first().map(|c| c.fx.len()).unwrap_or(0); if secs % 2 == 0 && self.script_log != secs { self.script_log = secs; eprintln!("t={secs}s step={step} fx_in_cfg={n} engine={}", self.engine.is_some()); } }
         let next = match (step, secs) {
             (0, 4..) => { eprintln!("STEP 1 add VST3"); self.edit_open = Some(Target::Channel(0)); self.add_effect_to_target(FxCfg::Vst3 { path, state: None }); 1 }
-            (1, 8..) => { eprintln!("STEP 2 open plugin editor"); let n = self.cfg.channels[0].fx.len() - 1; self.open_plugin_editor(Target::Channel(0), n); 2 }
+            (1, 8..) => { eprintln!("STEP 2 open plugin editor"); let n = self.cfg.channels[0].fx.len() - 1; if let Some(pl) = self.engine.as_ref().and_then(|h| h.fx_plugin(StripKind::Channel, "mic", n)) { if let Ok(mut g) = pl.lock() { let r = g.update_parameters(|u| { u.set(917724590, 0.9); Ok(()) }); eprintln!("set parameter: {:?}", r.is_ok()); } } 2 }
             (2, 13..) => { eprintln!("STEP 3 close editor window"); miclink_core::vst3::close_editors(); 3 }
             (3, 15..) => { eprintln!("STEP 4 rebuild engine (restore plugin state)"); self.restart = true; 4 }
             (4, 20..) => { eprintln!("STEP 5 bypass off/on"); if let Some(h) = self.engine.as_ref() { let n = self.cfg.channels[0].fx.len() - 1; let _ = h.fx_set_enabled(StripKind::Channel, "mic", n, false); let _ = h.fx_set_enabled(StripKind::Channel, "mic", n, true); } 5 }

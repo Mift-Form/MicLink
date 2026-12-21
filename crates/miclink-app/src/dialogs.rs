@@ -343,7 +343,6 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                 ui.painter().text(hr.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, &name, egui::FontId::proportional(14.5), c.text.gamma_multiply(dim));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hr).layout(Layout::right_to_left(Align::Center)));
                 if glyph_button(&mut child, Glyph::Trash, None, "Remove effect").clicked() { remove = Some(i); }
-                if matches!(fx[i], FxCfg::Vst3 { .. }) && child.button("Editor").clicked() { pend.plugin_editor = Some((t, i)); }
                 let mut on = fx_on[i];
                 if crate::theme::switch(&mut child, &mut on, col) {
                     fx_on[i] = on;
@@ -387,7 +386,7 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                                 if let Some(bi) = rm_band { bands.remove(bi); ch = true; }
                                 if ui.button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
                             }
-                            FxCfg::Vst3 { .. } => { caption(ui, "Use Editor for this plugin's own controls."); }
+                            FxCfg::Vst3 { .. } => { vst3_params(ui, engine, kind, id, i, col); }
                         }
                     });
                 }
@@ -614,4 +613,34 @@ fn draw_cell_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending, ci: 
     if err.is_some() { app.error = err; }
     if let Some(pos) = add_fx_at { pend.popup = Some(Popup::AddEffect(pos)); }
     if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
+}
+
+/// Generic controls for a VST3 plugin: one slider per parameter (the plugin's own window is not hosted:
+/// opening it corrupts memory in some plugins and took the whole app down).
+fn vst3_params(ui: &mut egui::Ui, engine: Option<&EngineHandle>, kind: miclink_core::engine::StripKind, id: &str, idx: usize, col: Color32) {
+    let Some(pl) = engine.and_then(|h| h.fx_plugin(kind, id, idx)) else { caption(ui, "The plugin is not running (its device is unavailable)."); return };
+    let key = egui::Id::new(("vst3params", id, idx));
+    let now = ui.input(|i| i.time);
+    let (mut rows, stamp): (Vec<(u32, String, f32)>, f64) = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
+    // read the list from the plugin now and then (never blocking the audio thread for long)
+    if rows.is_empty() || now - stamp > 1.5 {
+        if let Ok(g) = pl.try_lock() {
+            if let Ok(list) = g.get_parameters() {
+                rows = list.iter().filter(|p| { let n = p.name.to_lowercase(); !n.contains("visible") && !n.contains("tutorial") }).take(80).map(|p| (p.id, p.name.clone(), p.value as f32)).collect();
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(key, (rows.clone(), now)));
+    }
+    if rows.is_empty() { caption(ui, "This plugin exposes no parameters."); return; }
+    caption(ui, format!("{} parameters", rows.len()));
+    egui::ScrollArea::vertical().id_salt(("vst3scroll", id, idx)).max_height(300.0).show(ui, |ui| {
+        let mut changed: Option<(u32, f32)> = None;
+        for (pid, name, v) in rows.iter_mut() {
+            if param_slider(ui, name, v, 0.0, 1.0, "", col, false) { changed = Some((*pid, *v)); }
+        }
+        if let Some((pid, v)) = changed {
+            if let Ok(mut g) = pl.lock() { let _ = g.update_parameters(|u| { u.set(pid, v as f64); Ok(()) }); }
+            ui.ctx().data_mut(|d| d.insert_temp(key, (rows.clone(), now)));
+        }
+    });
 }

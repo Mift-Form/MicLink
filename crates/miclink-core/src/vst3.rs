@@ -20,6 +20,7 @@ impl Vst3Fx {
     /// Load on a dedicated thread: plugins must not be created on the UI thread, which owns the app's OpenGL
     /// context and COM/OLE state that plugin code can trip over (this crashed the whole app).
     pub fn load(path: &str, state_b64: Option<&str>, sample_rate: f32) -> anyhow::Result<Self> {
+        // a short-lived thread with no message pump: a pump would dispatch messages to the plugin's hidden windows and crash it
         let (p, s) = (path.to_string(), state_b64.map(|x| x.to_string()));
         std::thread::Builder::new().name("vst3-load".into())
             .spawn(move || Self::load_here(&p, s.as_deref(), sample_rate))?
@@ -107,7 +108,12 @@ use std::sync::OnceLock;
 struct SendPlugin(Arc<Mutex<Plugin>>);
 unsafe impl Send for SendPlugin {}
 
-enum UiCmd { Open(SendPlugin, mpsc::Sender<Result<(), String>>), CloseAll(mpsc::Sender<()>) }
+enum UiCmd {
+    /// Create a plugin on this thread (so its window can live on the same thread, as plugins expect).
+    Load(String, Option<String>, f32, mpsc::Sender<Result<Vst3Fx, String>>),
+    Open(SendPlugin, mpsc::Sender<Result<(), String>>),
+    CloseAll(mpsc::Sender<()>),
+}
 
 static EDITOR_THREAD: OnceLock<mpsc::Sender<UiCmd>> = OnceLock::new();
 
@@ -125,6 +131,7 @@ fn run_editors(rx: mpsc::Receiver<UiCmd>) {
     loop {
         loop {
             match rx.try_recv() {
+                Ok(UiCmd::Load(path, state, rate, ack)) => { let r = Vst3Fx::load_here(&path, state.as_deref(), rate).map_err(|e| format!("{e:#}")); let _ = ack.send(r); }
                 Ok(UiCmd::Open(SendPlugin(p), ack)) => {
                     let link = p.lock().ok().and_then(|g| g.control_link()).map(|l| (l, "MicLink VST3".to_string()));
                     let mut w = PluginWindow::with_link(p, link);
