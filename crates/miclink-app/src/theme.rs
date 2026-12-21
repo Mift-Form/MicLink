@@ -296,21 +296,67 @@ pub fn glyph_at(ui: &egui::Ui, center: Pos2, g: Glyph, col: Color32) { paint_gly
 
 /// Left-aligned, truncating label in a fixed box.
 pub fn left_label(ui: &mut egui::Ui, w: f32, h: f32, text: egui::RichText) -> egui::Response {
-    ui.allocate_ui_with_layout(Vec2::new(w, h), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(text).truncate().sense(Sense::click()))).inner
+    ui.allocate_ui_with_layout(Vec2::new(w, h), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(text).truncate().selectable(false))).inner
 }
 
 // ================================================================= motion
-/// 0 -> 1 over `secs` since the first time this id was seen (for entrance animations). Keeps repainting while running.
-pub fn appear(ctx: &egui::Context, id: egui::Id, secs: f32) -> f32 {
-    let t0 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, std::time::Instant::now));
-    let t = (t0.elapsed().as_secs_f32() / secs).clamp(0.0, 1.0);
-    if t < 1.0 { ctx.request_repaint(); }
-    if reduced_motion() { return 1.0; }
-    1.0 - 2.0f32.powf(-10.0 * t) // ease-out expo: arrives fast, settles softly
+/// Test hook: MICLINK_SLOWMO=10 stretches entrance animations so they can be captured half way.
+fn slowmo() -> f32 {
+    static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("MICLINK_SLOWMO").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
 }
 
-/// Forget an `appear` id so the animation plays again next time.
-pub fn reset_appear(ctx: &egui::Context, id: egui::Id) { ctx.data_mut(|d| d.remove::<std::time::Instant>(id)); }
+/// 0 -> 1 over `secs` from the moment this id shows up; starts over if it was gone for a frame (closed, removed
+/// and added again). Keeps repainting while running.
+pub fn appear(ctx: &egui::Context, id: egui::Id, secs: f32) -> f32 {
+    let pass = ctx.cumulative_pass_nr();
+    let t0 = ctx.data_mut(|d| {
+        let s = d.get_temp_mut_or_insert_with(id, || (std::time::Instant::now(), pass));
+        if pass > s.1 + 1 { s.0 = std::time::Instant::now(); }
+        s.1 = pass;
+        s.0
+    });
+    let t = (t0.elapsed().as_secs_f32() / (secs * slowmo())).clamp(0.0, 1.0);
+    if t < 1.0 { ctx.request_repaint(); }
+    if reduced_motion() { return 1.0; }
+    1.0 - (1.0 - t).powi(3) // ease-out: quick start, soft landing, slow enough to be seen
+}
+
+/// A fixed-size tile that unfolds: `k` is how much of its width and height is there yet (1 = all).
+pub fn grow<R>(ui: &mut egui::Ui, full: Vec2, k: Vec2, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let (r, _) = ui.allocate_exact_size(full * k, Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min, full)).layout(egui::Layout::left_to_right(egui::Align::Min)));
+    if k.x < 1.0 || k.y < 1.0 { child.set_clip_rect(r.intersect(ui.clip_rect())); child.multiply_opacity(k.x.min(k.y)); }
+    add(&mut child)
+}
+
+/// The same for a block whose height is only known once drawn (cards in a list): it opens downwards, pushing the rest.
+pub fn reveal(ui: &mut egui::Ui, id: egui::Id, add: impl FnOnce(&mut egui::Ui)) {
+    let t = appear(ui.ctx(), id, 0.3);
+    let key = id.with("height");
+    let known: f32 = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(0.0);
+    let (start, w) = (ui.cursor().min, ui.available_width());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(start, Vec2::new(w, 10_000.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+    if t < 1.0 {
+        let mut clip = child.clip_rect();
+        clip.max.y = clip.max.y.min(start.y + known * t);
+        child.set_clip_rect(clip);
+        child.multiply_opacity(t);
+    }
+    add(&mut child);
+    let full = child.min_rect().height();
+    ui.ctx().data_mut(|d| d.insert_temp(key, full));
+    ui.advance_cursor_after_rect(Rect::from_min_size(start, Vec2::new(w, full * t)));
+}
+
+/// Call first inside a drop-down list: its rows unroll from the top.
+pub fn unfold(ui: &mut egui::Ui) {
+    let t = appear(ui.ctx(), ui.id().with("unfold"), 0.22);
+    if t >= 1.0 { return; }
+    let mut clip = ui.clip_rect();
+    clip.max.y = clip.max.y.min(ui.cursor().top() + 260.0 * t);
+    ui.set_clip_rect(clip);
+}
 
 /// Smooth 0..1 follower of a bool (hover, selection...).
 pub fn ease(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 {

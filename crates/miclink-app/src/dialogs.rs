@@ -1,6 +1,6 @@
 //! Floating UI: menus (create channel / output / add app), the channel editor and Settings.
 //! Dialogs are opaque (own colour, border, dimmed backdrop) and animate in; effects get one hue each.
-use crate::theme::{appear, caption, ease, fx_color, toggle, glyph_at, glyph_button, lerp_color, level_bar, p, paint_texture, param_row, param_slider, reset_appear, tile_hue, Glyph, Pal};
+use crate::theme::{appear, caption, ease, fx_color, toggle, glyph_at, glyph_button, lerp_color, level_bar, p, paint_texture, param_row, param_slider, reveal, tile_hue, unfold, Glyph, Pal};
 use crate::{kind_of, App, Pending, Popup, Target};
 use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureId, Vec2};
 use miclink_core::autostart;
@@ -44,19 +44,34 @@ fn section(ui: &mut egui::Ui, title: &str) {
 }
 
 /// Floating menu at `pos`, fading and sliding in; returns its rect.
+/// A click raises whatever it lands on: without this, the backdrop clicked to close one dialog would cover the next
+/// one, dimming it and swallowing its clicks.
+fn keep_above_scrim<R>(ctx: &egui::Context, window: Option<egui::InnerResponse<R>>) {
+    if let Some(w) = window { ctx.move_to_top(w.response.layer_id); }
+}
+
 fn popup_area(ctx: &egui::Context, id: &str, pos: Pos2, width: f32, above: bool, add: impl FnOnce(&mut egui::Ui)) -> Rect {
     let c = pal_of(ctx);
-    let t = appear(ctx, egui::Id::new(("popup_in", id)), 0.16);
-    let slide = (1.0 - t) * if above { 8.0 } else { -8.0 };
+    let t = appear(ctx, egui::Id::new(("popup_in", id)), 0.26);
+    let key = egui::Id::new(("popup_rect", id));
+    let last: Option<Rect> = ctx.data(|d| d.get_temp(key));
     let mut area = egui::Area::new(egui::Id::new(id)).order(egui::Order::Foreground).constrain(true);
-    area = if above { area.pivot(Align2::LEFT_BOTTOM).fixed_pos(pos + Vec2::new(0.0, slide)) } else { area.fixed_pos(pos + Vec2::new(0.0, slide)) };
-    area.show(ctx, |ui| {
-        ui.set_opacity(t);
+    area = if above { area.pivot(Align2::LEFT_BOTTOM).fixed_pos(pos) } else { area.fixed_pos(pos) };
+    let rect = area.show(ctx, |ui| {
+        // unrolls away from the button that opened it
+        if let Some(r) = last.filter(|_| t < 1.0) {
+            let mut clip = r.expand(2.0);
+            if above { clip.min.y = r.bottom() - r.height() * t; } else { clip.max.y = r.top() + r.height() * t; }
+            ui.set_clip_rect(clip);
+            ui.set_opacity((t * 2.0).min(1.0));
+        }
         egui::Frame::new().fill(c.elevated).stroke(Stroke::new(1.0, c.tile_border)).corner_radius(16.0).inner_margin(8.0).show(ui, |ui| {
             ui.set_width(width);
             add(ui);
         });
-    }).response.rect
+    }).response.rect;
+    ctx.data_mut(|d| d.insert_temp(key, rect));
+    rect
 }
 
 fn search_box(ui: &mut egui::Ui, q: &mut String) {
@@ -75,7 +90,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
 /// Problems appear at the bottom, above everything else (a dialog may be open), until dismissed.
 fn draw_error(app: &mut App, ctx: &egui::Context) {
     let id = egui::Id::new("error_toast");
-    let Some(e) = app.error.clone() else { reset_appear(ctx, id); return };
+    let Some(e) = app.error.clone() else { return };
     let c = pal_of(ctx);
     let t = appear(ctx, id, 0.2);
     let w = (ctx.content_rect().width() - 80.0).min(560.0);
@@ -103,10 +118,12 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let running_icons = app_icons(app, ctx, &running);
     let mut close = false;
     let rect = match po {
-        Popup::Channel(pos) => popup_area(ctx, "popup_channel", pos, 360.0, true, |ui| {
+        // above "Add input" when there is room for the whole list, otherwise below it
+        Popup::Channel(pos) => { let above = pos.y > ctx.content_rect().center().y + 60.0; popup_area(ctx, "popup_channel", if above { pos } else { pos + Vec2::new(0.0, 58.0) }, 360.0, above, |ui| {
             search_box(ui, &mut app.create_query);
             let q = app.create_query.clone();
-            let room = (ctx.content_rect().height() - 330.0).max(360.0);
+            // the list scrolls, so that with the search box and "New" the menu fits without covering the button
+            let room = if above { 300.0 } else { (ctx.content_rect().bottom() - pos.y - 58.0 - 150.0).clamp(150.0, 300.0) };
             egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
                 let mics: Vec<&String> = app.in_names.iter().filter(|n| !is_virtual(n) && matches(&q, n)).collect();
                 if !mics.is_empty() { section(ui, "Input devices"); }
@@ -123,7 +140,7 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
             });
             section(ui, "New");
             if menu_row(ui, None, Glyph::Plus, "Add empty channel", None).clicked() { pend.add_channel = Some(("New channel".into(), vec![], true)); close = true; }
-        }),
+        }) }
         Popup::Output(pos) => popup_area(ctx, "popup_output", pos, 360.0, false, |ui| {
             search_box(ui, &mut app.create_query);
             let q = app.create_query.clone();
@@ -188,7 +205,6 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     };
     let clicked_away = ctx.input(|i| i.pointer.primary_clicked()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !rect.contains(p));
     if close || clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        for id in ["popup_channel", "popup_output", "popup_app", "popup_effect"] { reset_appear(ctx, egui::Id::new(("popup_in", id))); }
         app.popup = None;
     }
 }
@@ -236,14 +252,14 @@ fn draw_settings(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
         });
         if let Some(e) = app.router.last_error() { ui.add_space(6.0); caption(ui, format!("App routing: {e}")); }
     });
-    if close { app.settings_open = false; reset_appear(ctx, egui::Id::new("settings_in")); }
+    if close { app.settings_open = false; }
 }
 
 /// Source picker for plain input channels (microphones first, then playback devices captured as loopback).
 fn in_combo(ui: &mut egui::Ui, id: &str, kind: &mut SourceKind, dev: &mut Option<String>, ins: &[String], outs: &[String]) -> bool {
     let (bk, bd) = (*kind, dev.clone());
     let label = match (&*kind, &*dev) { (SourceKind::Capture, None) => "Default microphone".to_string(), (SourceKind::Capture, Some(d)) => d.clone(), (SourceKind::Loopback, None) => "Default playback".into(), (SourceKind::Loopback, Some(d)) => format!("Playback: {d}") };
-    egui::ComboBox::from_id_salt(id).width(380.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(380.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| { unfold(ui);
         // an input is a source that feeds the mixer: only capture devices belong here (playback devices are outputs)
         caption(ui, "Input devices");
         if ui.selectable_label(*kind == SourceKind::Capture && dev.is_none(), "Default microphone").clicked() { *kind = SourceKind::Capture; *dev = None; }
@@ -256,7 +272,7 @@ fn in_combo(ui: &mut egui::Ui, id: &str, kind: &mut SourceKind, dev: &mut Option
 fn out_combo(ui: &mut egui::Ui, id: &str, cur: &mut Option<String>, names: &[String]) -> bool {
     let before = cur.clone();
     let label = cur.clone().unwrap_or_else(|| "System default".into());
-    egui::ComboBox::from_id_salt(id).width(380.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).width(380.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| { unfold(ui);
         ui.selectable_value(cur, None, "System default");
         for n in names.iter().filter(|n| !is_virtual(n)) { ui.selectable_value(cur, Some(n.clone()), n); }
     });
@@ -345,10 +361,8 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
         let col = fx_color(k, dark);
         let key = (id.to_string(), i);
         let open = expanded.contains(&key);
-        let in_t = appear(ui.ctx(), egui::Id::new(("fxcard", id, i, k)), 0.22);
         let mut ch = false;
-        ui.scope(|ui| {
-            ui.set_opacity(in_t);
+        reveal(ui, egui::Id::new(("fxcard", id, i, k)), |ui| {
             card_frame(&c).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // header: dot, name, then switch / chevron / trash on the right (same slots on every card)
@@ -369,7 +383,9 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                 if plugin.is_some() && glyph_button(&mut child, Glyph::Window, None, "Open the plugin's window").clicked() { pend.plugin_window = Some((t, i)); }
                 if fx[i].as_plugin().is_some() && plugin.is_none() && !loading { ui.painter().text(hr.right_center() - Vec2::new(160.0, 0.0), Align2::RIGHT_CENTER, "Not loaded", egui::FontId::proportional(12.0), c.danger); }
                 glyph_at(&child, hr.right_center() - Vec2::new(142.0, 0.0), if open { Glyph::ChevronUp } else { Glyph::Chevron }, c.muted);
-                if open {
+                let mut body = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::new(("fxbody", id, i)), false);
+                body.set_open(open);
+                body.show_body_unindented(ui, |ui| {
                     ui.add_space(6.0);
                     ui.scope(|ui| {
                         ui.set_opacity(dim.max(0.6));
@@ -393,7 +409,7 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         caption(ui, format!("Band {}", bi + 1));
-                                        egui::ComboBox::from_id_salt(("band", id, i, bi)).selected_text(format!("{:?}", b.kind)).width(110.0).show_ui(ui, |ui| {
+                                        egui::ComboBox::from_id_salt(("band", id, i, bi)).selected_text(format!("{:?}", b.kind)).width(110.0).show_ui(ui, |ui| { unfold(ui);
                                             for kd in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf, BandKind::HighPass, BandKind::LowPass] { ch |= ui.selectable_value(&mut b.kind, kd, format!("{kd:?}")).changed(); }
                                         });
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if glyph_button(ui, Glyph::Close, None, "Remove band").clicked() { rm_band = Some(bi); } });
@@ -415,7 +431,7 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                             }
                         }
                     });
-                }
+                });
             });
         });
         if ch { if let Some(h) = engine { if let Err(x) = h.fx_replace(kind, id, i, &fx[i]) { *err = Some(x.to_string()); } } pend.live = true; }
@@ -475,7 +491,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let ink = if matches!(t, Target::Mix(_) | Target::Cell(..)) { c.bg } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
     let first_icon = icon_ids.first().copied().flatten();
 
-    egui::Window::new("editor").title_bar(false).resizable(false).collapsible(false)
+    let window = egui::Window::new("editor").title_bar(false).resizable(false).collapsible(false)
         .anchor(Align2::CENTER_CENTER, [0.0, (1.0 - t_in) * 14.0]).fixed_size([860.0, 520.0]).frame(dialog_frame(&c, t_in)).show(ctx, |ui| {
         ui.set_opacity(t_in);
         ui.horizontal_top(|ui| {
@@ -529,9 +545,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                             let mut rm = None;
                             for (ai, a) in ch.apps.iter().enumerate() {
                                 let alive = running.contains(&a.exe);
-                                let appear_t = appear(ui.ctx(), egui::Id::new(("approw", i, &a.exe)), 0.2);
-                                ui.scope(|ui| {
-                                    ui.set_opacity(appear_t);
+                                reveal(ui, egui::Id::new(("approw", i, &a.exe)), |ui| {
                                     card_frame(&c).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
@@ -575,12 +589,13 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
             });
         });
     });
+    keep_above_scrim(ctx, window);
     if err.is_some() { app.error = err; }
     if route_dirty { pend.router_dirty = true; }
     if let Some(pos) = add_app_at { pend.popup = Some(Popup::AddApp(pos)); }
     if let Some(pos) = add_fx_at { pend.popup = Some(Popup::AddEffect(pos)); }
-    if remove { pend.remove = Some(t); reset_appear(ctx, anim_id); }
-    else if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
+    if remove { pend.remove = Some(t); }
+    else if close { app.edit_open = None; pend.live = true; }
 }
 
 /// Effects on one crosspoint of the table (applied to this input -> output path only).
@@ -604,7 +619,7 @@ fn draw_cell_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending, ci: 
     let mut add_fx_at: Option<Pos2> = None;
     let (cid, mid) = (app.cfg.channels[ci].id.clone(), app.cfg.mixes[mi].id.clone());
     let App { cfg, engine, fx_expanded, .. } = &mut *app;
-    egui::Window::new("cell_editor").title_bar(false).resizable(false).collapsible(false)
+    let window = egui::Window::new("cell_editor").title_bar(false).resizable(false).collapsible(false)
         .anchor(Align2::CENTER_CENTER, [0.0, (1.0 - t_in) * 14.0]).fixed_size([560.0, 520.0]).frame(dialog_frame(&c, t_in)).show(ctx, |ui| {
         ui.set_opacity(t_in);
         ui.horizontal(|ui| {
@@ -623,9 +638,10 @@ fn draw_cell_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending, ci: 
             }
         });
     });
+    keep_above_scrim(ctx, window);
     if err.is_some() { app.error = err; }
     if let Some(pos) = add_fx_at { pend.popup = Some(Popup::AddEffect(pos)); }
-    if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
+    if close { app.edit_open = None; pend.live = true; }
 }
 
 /// "Band 1 Filter Gain" -> ("Band 1", "Filter Gain"): plugins number their sections this way.

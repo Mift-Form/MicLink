@@ -1,7 +1,7 @@
 //! Main screen: sidebar, title with the "listening to" controls, and the inputs x outputs matrix.
 //! Every strip uses the same fixed slots (icon | name | mute | fader | action) so rows line up exactly,
 //! and crosspoint content is centred in its tile.
-use crate::theme::{activity_color, appear, caption, ease, fader, glyph_at, glyph_button, icon_tile, left_label, lerp_color, p, strip_icon, tile, tile_hue, Glyph};
+use crate::theme::{activity_color, appear, caption, ease, fader, glyph_at, glyph_button, grow, icon_tile, left_label, lerp_color, p, strip_icon, tile, tile_hue, Glyph};
 use crate::{App, Pending, Popup, Target};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
 use miclink_core::config::SourceKind;
@@ -74,27 +74,27 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     // icons of the first app of each category channel (loaded once, cached)
     let chan_icons: Vec<Option<egui::TextureId>> = (0..app.cfg.channels.len()).map(|i| app.cfg.channels[i].apps.first().and_then(|a| a.path.clone()).and_then(|p| app.icon(&ctx, &p))).collect();
 
-    // axis labels: rows are inputs, columns are outputs
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, 14.0), Sense::hover());
-        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "Inputs", egui::FontId::proportional(12.0), c.muted);
-        caption(ui, "Outputs");
-    });
-    // ---- output columns
+    // axis labels, each right above what it names: "Outputs" over the columns, "Inputs" over the first row
     ui.horizontal(|ui| {
         ui.add_space(LABEL_W + GAP);
+        caption(ui, "Outputs");
+    });
+    // how much of each output column is there (a new one widens into place)
+    let col_t: Vec<f32> = app.cfg.mixes.iter().map(|m| appear(&ctx, egui::Id::new(("mixin", &m.id)), 0.32)).collect();
+    // ---- output columns
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, TILE_H), Sense::hover());
+        ui.painter().text(r.left_bottom(), egui::Align2::LEFT_BOTTOM, "Inputs", egui::FontId::proportional(12.0), c.muted);
         for mi in 0..app.cfg.mixes.len() {
             let m = &app.cfg.mixes[mi];
-            let t_in = appear(&ctx, egui::Id::new(("mixin", &m.id)), 0.25);
             let level = *app.peaks.get(&format!("mix:{}", m.id)).unwrap_or(&-90.0);
             let gone = app.unavailable.contains(&format!("m:{}", m.id));
             let sub = if gone { "Unavailable".to_string() } else if m.cable.is_some() { "Virtual output".to_string() } else { crate::short_name(&m.device.clone().unwrap_or_else(|| "System default".into())) };
             let glyph = if m.cable.is_some() || m.pending { Glyph::Apps } else { Glyph::Headphones };
-            ui.scope(|ui| {
-                ui.set_opacity(t_in);
+            grow(ui, Vec2::new(CELL_W, TILE_H), Vec2::new(col_t[mi], 1.0), |ui| {
                 let (bg, _) = tile(ui, Vec2::new(CELL_W, TILE_H), c.tile, egui::Id::new(("mixhead", mi)), |ui, _| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    icon_tile(ui, ICON, c.text, glyph, c.bg);
+                    if icon_tile(ui, ICON, c.text, glyph, c.bg).clicked() { pend.edit = Some(Target::Mix(mi)); }
                     ui.add_space(10.0);
                     ui.allocate_ui_with_layout(Vec2::new(OUT_NAME_W, ICON), Layout::top_down(Align::Min), |ui| {
                         ui.set_min_width(OUT_NAME_W); // short names must not pull the controls to the left
@@ -108,7 +108,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, BTN), Sense::hover());
                     glyph_at(ui, r.center(), Glyph::Bars, activity_color(ui, level));
                 });
-                if bg.clicked() { pend.edit = Some(Target::Mix(mi)); }
+                if bg.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { pend.edit = Some(Target::Mix(mi)); }
             });
         }
         let (add, _) = tile(ui, Vec2::new(38.0, TILE_H), c.tile, egui::Id::new("addmix"), |ui, _| { ui.add_space(0.0); });
@@ -120,9 +120,9 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     // ---- input rows
     for ci in 0..app.cfg.channels.len() {
         let row_icon = chan_icons[ci];
-        let t_in = appear(&ctx, egui::Id::new(("rowin", &app.cfg.channels[ci].id)), 0.28);
-        ui.horizontal(|ui| {
-            ui.set_opacity(t_in);
+        let t_in = appear(&ctx, egui::Id::new(("rowin", &app.cfg.channels[ci].id)), 0.32);
+        let row_w = LABEL_W + app.cfg.mixes.len() as f32 * (CELL_W + GAP);
+        grow(ui, Vec2::new(row_w, TILE_H), Vec2::new(1.0, t_in), |ui| {
             let hue = tile_hue(ci, dark);
             let App { cfg, engine, peaks, unavailable, .. } = &mut *app;
             let level = *peaks.get(&format!("channel:{}", cfg.channels[ci].id)).unwrap_or(&-90.0);
@@ -133,22 +133,20 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                 let sub = if gone { "Unavailable".to_string() }
                     else if c0.cable.is_some() { match c0.apps.len() { 0 => "No apps".to_string(), 1 => c0.apps[0].name.clone(), n => format!("{n} apps") } }
                     else { crate::short_name(&c0.device.clone().unwrap_or_else(|| "Default".into())) };
-                tile(ui, Vec2::new(LABEL_W, TILE_H), c.tile, egui::Id::new(("chrow", ci)), |ui, _| {
+                let (bg, ()) = tile(ui, Vec2::new(LABEL_W, TILE_H), c.tile, egui::Id::new(("chrow", ci)), |ui, _| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let fill = if c0.muted { c.track } else { hue };
                     let ink = if c0.muted { c.muted } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
                     if strip_icon(ui, ICON, row_icon, fill, glyph, ink).clicked() { pend.edit = Some(Target::Channel(ci)); }
                     ui.add_space(10.0);
-                    let nm = ui.allocate_ui_with_layout(Vec2::new(NAME_W, ICON), Layout::top_down(Align::Min), |ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(NAME_W, ICON), Layout::top_down(Align::Min), |ui| {
                         ui.set_min_width(NAME_W);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add_space(1.0);
-                        let n = left_label(ui, NAME_W, 18.0, RichText::new(&c0.name).strong().size(14.0));
+                        left_label(ui, NAME_W, 18.0, RichText::new(&c0.name).strong().size(14.0));
                         let col = if gone { c.danger } else { c.muted };
                         left_label(ui, NAME_W, 16.0, RichText::new(sub).size(12.0).color(col));
-                        n
-                    }).inner;
-                    if nm.clicked() { pend.edit = Some(Target::Channel(ci)); }
+                    });
                     ui.add_space(8.0);
                     let (g, tint) = if c0.muted { (Glyph::SpeakerOff, Some(c.danger)) } else { (Glyph::Speaker, None) };
                     if glyph_button(ui, g, tint, if c0.muted { "Unmute" } else { "Mute" }).clicked() { c0.muted = !c0.muted; pend.live = true; if let Some(h) = engine.as_ref() { let _ = h.set_channel_mute(&c0.id, c0.muted); } }
@@ -157,6 +155,8 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     ui.add_space(8.0);
                     if glyph_button(ui, Glyph::Bars, Some(activity_color(ui, level)), "Effects").clicked() { pend.fx = Some(Target::Channel(ci)); }
                 });
+                // anywhere else on the channel opens its settings
+                if bg.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { pend.edit = Some(Target::Channel(ci)); }
             }
             let (cid, ncol) = (cfg.channels[ci].id.clone(), cfg.mixes.len());
             for mi in 0..ncol {
@@ -168,11 +168,22 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                 let tid = egui::Id::new(("cell", ci, mi));
                 let red = ease(&ctx, tid.with("red"), on && r.muted && !blocked, 0.18);
                 let fill = if red > 0.01 { lerp_color(c.tile, c.danger_tile, red) } else { c.tile };
+                let bg = grow(ui, Vec2::new(CELL_W, TILE_H), Vec2::new(col_t[mi], 1.0), |ui| {
                 let (bg, ()) = tile(ui, Vec2::new(CELL_W, TILE_H), fill, tid, |ui, hovered| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     if off { caption(ui, "Unavailable"); return; }
                     if blocked { caption(ui, "Blocked: would feed back"); return; }
-                    if !on { if hovered { caption(ui, "Click to route here"); } return; }
+                    if !on {
+                        // an empty crosspoint offers a + in its middle while the pointer is over it
+                        let hv = ease(&ctx, tid.with("plus"), hovered, 0.16);
+                        if hv > 0.01 {
+                            let center = ui.max_rect().center();
+                            ui.painter().circle_stroke(center, 10.0 + 4.0 * hv, egui::Stroke::new(1.5, c.muted.gamma_multiply(hv)));
+                            let arm = 5.0 * hv;
+                            for d in [Vec2::new(arm, 0.0), Vec2::new(0.0, arm)] { ui.painter().line_segment([center - d, center + d], egui::Stroke::new(1.6, c.text.gamma_multiply(hv))); }
+                        }
+                        return;
+                    }
                     // [mute 28][8][fader 92][8][effects 28][8][remove 28] = exactly the 200 px inside the tile: centred
                     let (g, tint) = if r.muted { (Glyph::SpeakerOff, Some(c.danger)) } else { (Glyph::Speaker, None) };
                     let b = glyph_button(ui, g, tint, if r.muted { "Unmute" } else { "Mute" });
@@ -192,6 +203,8 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                             if let Some(h) = engine.as_ref() { let _ = h.set_route_mute(&cid, &mid, true); }
                         }
                     } else { ui.allocate_exact_size(Vec2::splat(BTN), Sense::hover()); }
+                });
+                if !on && !off && !blocked { bg.on_hover_cursor(egui::CursorIcon::PointingHand) } else { bg }
                 });
                 if !off && !blocked && !on && bg.clicked() {
                     r.enabled = Some(true); r.muted = false; if r.gain <= 0.0 { r.gain = 1.0; }

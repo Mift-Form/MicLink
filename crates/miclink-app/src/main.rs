@@ -123,6 +123,9 @@ pub struct App {
     pub popup: Option<Popup>,
     pub edit_tab: usize,
     pub selftest: Option<std::time::Instant>,
+    /// Test hook: MICLINK_CLICKS="ms:x,y;..." clicks inside the window without touching the real mouse.
+    clicks: std::collections::VecDeque<(u128, egui::Pos2, Option<bool>)>,
+    born: std::time::Instant,
     /// Test hook, see `run_stress`.
     stress: Option<(std::time::Instant, u32)>,
     pub icons: HashMap<String, Option<egui::TextureHandle>>,
@@ -184,6 +187,16 @@ fn device_names() -> (Vec<String>, Vec<String>) {
     (devs.iter().filter(|d| d.input && !d.output).map(|d| d.name.clone()).collect(), devs.iter().filter(|d| d.output).map(|d| d.name.clone()).collect())
 }
 
+/// Each scripted click is a press followed, a little later, by its release; "ms:~x,y" only moves the pointer there.
+fn scripted_clicks() -> std::collections::VecDeque<(u128, egui::Pos2, Option<bool>)> {
+    let spec = std::env::var("MICLINK_CLICKS").unwrap_or_default();
+    spec.split(';').filter_map(|c| {
+        let (at, xy) = c.split_once(':')?;
+        let (x, y) = xy.trim_start_matches('~').split_once(',')?;
+        Some((at.parse::<u128>().ok()?, egui::pos2(x.parse().ok()?, y.parse().ok()?), xy.starts_with('~')))
+    }).flat_map(|(at, p, hover)| if hover { vec![(at, p, None)] } else { vec![(at, p, Some(true)), (at + 80, p, Some(false))] }).collect()
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&cc.egui_ctx);
@@ -215,7 +228,7 @@ impl App {
             ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, peaks: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs_rx: None, devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
-            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
+            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, born: std::time::Instant::now(), clicks: scripted_clicks(), icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
             sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
@@ -527,10 +540,11 @@ impl App {
     }
 
     /// Honour Windows "Animation effects = off" (re-checked every couple of seconds).
-    fn sync_window_effects(&mut self, _ctx: &egui::Context) {
+    fn sync_window_effects(&mut self, ctx: &egui::Context) {
         if self.sys_check.elapsed().as_secs() >= 2 {
             self.sys_check = std::time::Instant::now();
             theme::set_reduced_motion(!system::animations_enabled());
+            ctx.all_styles_mut(|s| s.animation_time = if theme::reduced_motion() { 0.0 } else { 0.22 });
         }
     }
 
@@ -802,6 +816,16 @@ impl eframe::App for App {
             drop(self.instance.take());
             if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).spawn(); }
             std::process::exit(0);
+        }
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.clicks.is_empty() { return; }
+        ctx.request_repaint();
+        if self.clicks.front().is_some_and(|c| self.born.elapsed().as_millis() >= c.0) {
+            let (_, pos, pressed) = self.clicks.pop_front().unwrap();
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed { raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }); }
         }
     }
 
