@@ -186,7 +186,6 @@ fn draw_settings(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
             match r { Ok(()) => { app.autostart = auto; app.cfg.autostart = auto; pend.live = true; } Err(e) => app.error = Some(format!("autostart: {e}")) }
         }
         if toggle(ui, &mut app.cfg.auto_update, "Update automatically") { pend.live = true; }
-        if toggle(ui, &mut app.cfg.glass, "Glass effect on the window") { pend.live = true; }
         ui.add_space(6.0);
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, c.tile_border));

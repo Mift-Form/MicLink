@@ -146,9 +146,6 @@ pub struct Config {
     /// Check GitHub releases and update MicLink by itself.
     #[serde(default = "yes")]
     pub auto_update: bool,
-    /// Translucent glass look (window backdrop blur). Off = opaque surfaces.
-    #[serde(default = "yes")]
-    pub glass: bool,
 }
 
 fn one() -> f32 { 1.0 }
@@ -210,7 +207,6 @@ impl Config {
             autostart: false,
             monitor: None,
             auto_update: true,
-            glass: true,
             channels: vec![ChannelCfg { kind: SourceKind::Capture, device: Some("Mic In (Elgato Wave:3)".into()), ..ChannelCfg::new("mic", "Wave:3 Mic") }],
             mixes: vec![MixCfg { device: Some("Headphones (Elgato Wave:3)".into()), ..MixCfg::new("monitor", "Headphones") }],
             routes: vec![RouteCfg { channel: "mic".into(), mix: "monitor".into(), gain: 1.0, muted: false, enabled: Some(true), fx: vec![], fx_on: vec![] }],

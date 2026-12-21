@@ -44,25 +44,11 @@ pub fn pal(dark: bool) -> Pal {
               track: rgb(0xD4, 0xD4, 0xD4), track_fill: rgb(0xA8, 0xA8, 0xA8), thumb: rgb(0x6A, 0x6A, 0x6A),
               surface: rgb(0xFF, 0xFF, 0xFF), raised: rgb(0xEE, 0xEE, 0xEE), border: rgb(0xDD, 0xDD, 0xDD) }
     };
-    if glass() {
-        let a = Color32::from_rgba_unmultiplied;
-        if dark {
-            p.bg = a(16, 16, 20, 228); p.sidebar = a(0, 0, 0, 205); p.tile = a(255, 255, 255, 17); p.tile_hover = a(255, 255, 255, 32); p.tile_border = a(255, 255, 255, 30);
-            p.card = a(255, 255, 255, 15); p.elevated = a(30, 30, 35, 255); p.raised = a(255, 255, 255, 26); p.border = a(255, 255, 255, 34); p.danger_tile = a(255, 96, 86, 62);
-        } else {
-            p.bg = a(246, 246, 249, 218); p.sidebar = a(236, 236, 240, 200); p.tile = a(255, 255, 255, 150); p.tile_hover = a(255, 255, 255, 214); p.tile_border = a(0, 0, 0, 20);
-            p.card = a(255, 255, 255, 120); p.elevated = a(252, 252, 255, 255); p.raised = a(255, 255, 255, 170); p.border = a(0, 0, 0, 26); p.danger_tile = a(214, 64, 54, 44);
-        }
-    }
     p.surface = p.tile;
     p
 }
 
-static GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Translucent glass surfaces (needs the window backdrop); off = opaque surfaces.
-pub fn glass() -> bool { GLASS.load(std::sync::atomic::Ordering::Relaxed) }
-pub fn set_glass(on: bool) { GLASS.store(on, std::sync::atomic::Ordering::Relaxed); }
 /// Honour Windows "Animation effects = off": every transition becomes instant.
 pub fn reduced_motion() -> bool { REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn set_reduced_motion(on: bool) { REDUCED_MOTION.store(on, std::sync::atomic::Ordering::Relaxed); }
@@ -124,7 +110,7 @@ fn style_for(theme: Theme) -> impl FnOnce(&mut egui::Style) {
 }
 
 /// Install fonts + both themes. The active one follows the system (override for testing: MICLINK_THEME=light|dark).
-/// (Re)build both themes from the current palette (call again after toggling glass).
+/// (Re)build both themes from the current palette (call again if the palette changes).
 pub fn apply_styles(ctx: &egui::Context) {
     ctx.style_mut_of(Theme::Dark, style_for(Theme::Dark));
     ctx.style_mut_of(Theme::Light, style_for(Theme::Light));
@@ -265,10 +251,6 @@ pub fn tile<R>(ui: &mut egui::Ui, size: Vec2, fill: Color32, id: egui::Id, inner
     let fill = if fill == c.tile { lerp_color(c.tile, c.tile_hover, hv) } else { fill };
     ui.painter().rect_filled(rect, 12.0, fill);
     ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside);
-    if glass() { // specular edge: a faint light catching the top of the glass
-        let hl = if ui.visuals().dark_mode { Color32::from_white_alpha(46) } else { Color32::from_white_alpha(230) };
-        ui.painter().line_segment([rect.left_top() + Vec2::new(13.0, 1.0), rect.right_top() + Vec2::new(-13.0, 1.0)], Stroke::new(1.0, hl));
-    }
     let inner_rect = rect.shrink2(Vec2::new(10.0, 0.0));
     // a child ui draws on top without moving the parent layout cursor (scope_builder would)
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));

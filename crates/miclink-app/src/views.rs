@@ -210,11 +210,15 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     let c = p(ui);
     egui::CentralPanel::default().frame(egui::Frame::new().fill(c.bg)).show(ui, |ui| {
         let full = ui.max_rect();
-        let side = Rect::from_min_size(full.min, Vec2::new(SIDEBAR_W, full.height()));
+        let title = Rect::from_min_size(full.min, Vec2::new(full.width(), TITLE_H));
+        let body_top = full.top() + TITLE_H;
+        let side = Rect::from_min_max(Pos2::new(full.left(), body_top), Pos2::new(full.left() + SIDEBAR_W, full.bottom()));
         ui.painter().rect_filled(side, 0.0, c.sidebar);
+        title_bar(ui, title);
         ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(Vec2::new(8.0, 16.0))), |ui| sidebar(app, ui, pend));
 
-        let main = Rect::from_min_max(Pos2::new(full.left() + SIDEBAR_W + 24.0, full.top() + 18.0), Pos2::new(full.right() - 24.0, full.bottom() - 12.0));
+        let main = Rect::from_min_max(Pos2::new(full.left() + SIDEBAR_W + 24.0, body_top + 18.0), Pos2::new(full.right() - 24.0, full.bottom() - 12.0));
+        if !ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false)) { ui.painter().rect_stroke(full, 0.0, egui::Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside); }
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Mixer").size(28.0).strong());
@@ -229,4 +233,55 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| matrix(app, ui, pend));
         });
     });
+}
+
+const TITLE_H: f32 = 38.0;
+
+/// Our own window title bar: app mark + name, drag area (double-click maximises), and the three window buttons.
+fn title_bar(ui: &mut egui::Ui, rect: Rect) {
+    let c = p(ui);
+    let ctx = ui.ctx().clone();
+    ui.painter().rect_filled(rect, 0.0, c.sidebar);
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, c.tile_border));
+    // mark + name
+    let mark = Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(20.0));
+    ui.painter().rect_filled(mark, 6.0, c.accent);
+    glyph_at(ui, mark.center(), Glyph::Mic, if ui.visuals().dark_mode { Color32::from_rgb(0x0B, 0x12, 0x20) } else { Color32::WHITE });
+    ui.painter().text(rect.left_center() + Vec2::new(46.0, 0.0), egui::Align2::LEFT_CENTER, "MicLink", egui::FontId::proportional(13.0), c.text);
+
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let bw = 46.0;
+    // drag area = everything left of the buttons
+    let drag = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 3.0 * bw, rect.bottom()));
+    let dresp = ui.interact(drag, egui::Id::new("title_drag"), Sense::click_and_drag());
+    if dresp.drag_started_by(egui::PointerButton::Primary) { ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag); }
+    if dresp.double_clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)); }
+
+    let buttons = [("Minimize", 0), ("Maximize", 1), ("Close", 2)];
+    for (k, (tip, kind)) in buttons.into_iter().enumerate() {
+        let br = Rect::from_min_size(Pos2::new(rect.right() - (3 - k) as f32 * bw, rect.top()), Vec2::new(bw, rect.height() - 1.0));
+        let resp = ui.interact(br, egui::Id::new(("title_btn", kind)), Sense::click()).on_hover_text(if kind == 1 && maximized { "Restore" } else { tip });
+        let hv = ease(&ctx, resp.id.with("hov"), resp.hovered(), 0.12);
+        let (fill, ink) = if kind == 2 { (lerp_color(Color32::TRANSPARENT, c.danger, hv), lerp_color(c.text, Color32::WHITE, hv)) } else { (c.tile_hover.gamma_multiply(hv), c.text) };
+        ui.painter().rect_filled(br, 0.0, fill);
+        let ctr = br.center();
+        let st = egui::Stroke::new(1.2, ink);
+        match kind {
+            0 => { ui.painter().line_segment([ctr + Vec2::new(-5.0, 0.0), ctr + Vec2::new(5.0, 0.0)], st); }
+            1 if maximized => {
+                ui.painter().rect_stroke(Rect::from_center_size(ctr + Vec2::new(-1.0, 1.0), Vec2::splat(8.0)), 1.0, st, egui::StrokeKind::Middle);
+                ui.painter().line_segment([ctr + Vec2::new(-1.0, -4.5), ctr + Vec2::new(5.0, -4.5)], st);
+                ui.painter().line_segment([ctr + Vec2::new(5.0, -4.5), ctr + Vec2::new(5.0, 3.0)], st);
+            }
+            1 => { ui.painter().rect_stroke(Rect::from_center_size(ctr, Vec2::splat(10.0)), 1.5, st, egui::StrokeKind::Middle); }
+            _ => { ui.painter().line_segment([ctr + Vec2::new(-5.0, -5.0), ctr + Vec2::new(5.0, 5.0)], st); ui.painter().line_segment([ctr + Vec2::new(5.0, -5.0), ctr + Vec2::new(-5.0, 5.0)], st); }
+        }
+        if resp.clicked() {
+            match kind {
+                0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                1 => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+    }
 }
