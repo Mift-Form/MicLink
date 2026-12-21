@@ -312,10 +312,12 @@ fn err_cb(sh: Arc<Shared>, who: String) -> impl FnMut(cpal::Error) + Send + 'sta
     move |e| {
         // cpal passes AUDCLNT_E_DEVICE_INVALIDATED (0x88890004) on as a plain OS error
         if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated) || e.to_string().contains("-2004287484") { sh.lost.store(true, Relaxed); }
-        // some devices report the same hiccup over and over: one line now and then is enough
-        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        // only the same message about the same device is held back: nothing else may be lost behind it
+        static LAST: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+        let text = format!("audio stream error on {who}: {e}");
         if let Ok(mut last) = LAST.lock() {
-            if last.is_none_or(|t| t.elapsed().as_secs() >= 30) { *last = Some(std::time::Instant::now()); crate::logfile::line(format!("audio stream error on {who}: {e}")); }
+            last.retain(|(_, t)| t.elapsed().as_secs() < 30);
+            if !last.iter().any(|(m, _)| *m == text) { crate::logfile::line(&text); last.push((text, std::time::Instant::now())); }
         }
     }
 }
