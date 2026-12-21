@@ -86,6 +86,7 @@ pub struct App {
     pub jobs_tx: mpsc::Sender<JobDone>,
     pub jobs_rx: mpsc::Receiver<JobDone>,
     pub busy: u32,
+    pub rebuild: Option<(mpsc::Receiver<(Result<EngineHandle, String>, HashSet<String>)>, String)>,
     pub unavailable: HashSet<String>,
     pub create_query: String,
     pub app_query: String,
@@ -178,7 +179,7 @@ impl App {
         let mut app = App {
             cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0,
             in_names, out_names, plugins: vst3::scan(), autostart: autostart::is_enabled(), fx_open: None, edit_open: None, settings_open: false,
-            upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, busy: 0, unavailable: HashSet::new(),
+            upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, busy: 0, rebuild: None, unavailable: HashSet::new(),
             create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, script: None, script_log: 99,
             sys_check: std::time::Instant::now(),
         };
@@ -351,41 +352,62 @@ impl App {
         self.last_state_sync = std::time::Instant::now();
     }
 
+    /// Rebuild the audio engine in the background. The UI never waits: changes are made to the config at once,
+    /// and a rebuild that finishes with an out-of-date config is simply followed by another one.
     pub fn restart_engine(&mut self) {
+        if self.rebuild.is_some() { return; } // `restart` stays set: runs again when this one is done
         self.restart = false;
-        miclink_core::vst3::close_editors();
         self.sync_states();
-        if let Some(h) = self.engine.take() { h.stop(); }
         ensure_matrix(&mut self.cfg);
-        // A missing device (unplugged mic, cable not yet created) must not stop everything else: leave that strip out.
-        let mut ecfg = self.cfg.clone();
-        self.unavailable.clear();
-        ecfg.channels.retain(|c| {
-            if c.pending { return false; } // cable still being created
-            let ok = devices::find(c.device.as_deref(), c.kind == SourceKind::Loopback).is_ok();
-            if !ok { self.unavailable.insert(format!("c:{}", c.id)); }
-            ok
+        let snapshot = serde_json::to_string(&self.persistable()).unwrap_or_default();
+        let (cfg, old) = (self.cfg.clone(), self.engine.take());
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("engine-rebuild".into()).spawn(move || {
+            if let Some(h) = old { h.stop(); }
+            // A missing device (unplugged mic, cable not yet there) must not stop everything else: leave that strip out.
+            let mut ecfg = cfg;
+            let mut unavailable = HashSet::new();
+            ecfg.channels.retain(|c| {
+                if c.pending { return false; } // cable still being created
+                let ok = devices::find(c.device.as_deref(), c.kind == SourceKind::Loopback).is_ok();
+                if !ok { unavailable.insert(format!("c:{}", c.id)); }
+                ok
+            });
+            ecfg.mixes.retain(|m| {
+                if m.pending { return false; }
+                let ok = devices::find(m.device.as_deref(), true).is_ok();
+                if !ok { unavailable.insert(format!("m:{}", m.id)); }
+                ok
+            });
+            if let Some(mon) = &ecfg.monitor { if devices::find(mon.device.as_deref(), true).is_err() { ecfg.monitor = None; } }
+            ecfg.routes.retain(|r| ecfg.channels.iter().any(|c| c.id == r.channel) && ecfg.mixes.iter().any(|m| m.id == r.mix));
+            let r = Engine::start(&ecfg).map_err(|e| format!("{e:#}"));
+            let _ = tx.send((r, unavailable));
         });
-        ecfg.mixes.retain(|m| {
-            if m.pending { return false; }
-            let ok = devices::find(m.device.as_deref(), true).is_ok();
-            if !ok { self.unavailable.insert(format!("m:{}", m.id)); }
-            ok
-        });
-        if let Some(mon) = &ecfg.monitor { if devices::find(mon.device.as_deref(), true).is_err() { ecfg.monitor = None; } }
-        ecfg.routes.retain(|r| ecfg.channels.iter().any(|c| c.id == r.channel) && ecfg.mixes.iter().any(|m| m.id == r.mix));
-        match Engine::start(&ecfg) {
+        self.rebuild = Some((rx, snapshot));
+    }
+
+    /// Pick up a finished background rebuild.
+    fn poll_rebuild(&mut self) {
+        let Some((rx, snapshot)) = &self.rebuild else { return };
+        let Ok((res, unavailable)) = rx.try_recv() else { return };
+        let snapshot = snapshot.clone();
+        self.rebuild = None;
+        self.unavailable = unavailable;
+        match res {
             Ok(h) => {
                 if h.failures.is_empty() { self.retries = 0; self.retry_at = None; self.error = None; }
                 else if self.retries < 6 { self.retries += 1; self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(1500)); self.error = None; }
                 else { self.error = Some(h.failures.join("; ")); self.retry_at = None; }
                 self.engine = Some(h);
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(e),
         }
+        // anything changed while the engine was being rebuilt (volume, a new effect...) needs another pass
+        if serde_json::to_string(&self.persistable()).unwrap_or_default() != snapshot { self.restart = true; }
+        self.router_dirty = true;
         let _ = self.persistable().save(&self.path);
     }
-
     /// Tell the router which executable must play on which cable.
     pub fn update_router(&mut self) {
         self.router_dirty = false;
@@ -559,6 +581,7 @@ impl eframe::App for App {
             self.save_config();
         }
 
+        self.poll_rebuild();
         self.run_script();
         if self.selftest.is_some_and(|t| t.elapsed().as_secs() > 18) && !self.cfg.channels.is_empty() { self.selftest = None; self.remove_target(Target::Channel(0)); }
         let mut pend = Pending::default();

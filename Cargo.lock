@@ -2299,6 +2299,7 @@ dependencies = [
  "embed-resource",
  "ico",
  "miclink-core",
+ "serde_json",
  "tiny-skia 0.12.0",
  "vst3-host",
  "windows 0.101.0",

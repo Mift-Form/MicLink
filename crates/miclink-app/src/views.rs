@@ -54,7 +54,7 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     nav_item(ui, Glyph::Mixer, "Mixer", true);
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if nav_item(ui, Glyph::Gear, "Settings", app.settings_open).clicked() { pend.toggle_settings = true; }
-        if app.busy > 0 {
+        if false {
             ui.add_space(6.0);
             ui.horizontal(|ui| { ui.add_space(14.0); let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover()); spinner(ui, r.center(), 6.0, c.muted); caption(ui, "Working…"); });
         }
@@ -84,7 +84,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
             let t_in = appear(&ctx, egui::Id::new(("mixin", &m.id)), 0.25);
             let level = *app.peaks.get(&format!("mix:{}", m.id)).unwrap_or(&-90.0);
             let gone = app.unavailable.contains(&format!("m:{}", m.id));
-            let sub = if m.pending { "Creating…".to_string() } else if gone { "Unavailable".to_string() } else if m.cable.is_some() { "Virtual output".to_string() } else { crate::short_name(&m.device.clone().unwrap_or_else(|| "System default".into())) };
+            let sub = if gone { "Unavailable".to_string() } else if m.cable.is_some() { "Virtual output".to_string() } else { crate::short_name(&m.device.clone().unwrap_or_else(|| "System default".into())) };
             let glyph = if m.cable.is_some() || m.pending { Glyph::Apps } else { Glyph::Headphones };
             ui.scope(|ui| {
                 ui.set_opacity(t_in);
@@ -101,7 +101,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     });
                     ui.add_space(8.0);
                     let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, BTN), Sense::hover());
-                    if m.pending { spinner(ui, r.center(), 7.0, c.muted); } else { glyph_at(ui, r.center(), Glyph::Bars, activity_color(ui, level)); }
+                    glyph_at(ui, r.center(), Glyph::Bars, activity_color(ui, level));
                 });
                 if bg.clicked() { pend.edit = Some(Target::Mix(mi)); }
             });
@@ -125,7 +125,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                 let c0 = &mut cfg.channels[ci];
                 let gone = unavailable.contains(&format!("c:{}", c0.id));
                 let glyph = if c0.cable.is_some() || c0.pending { Glyph::Apps } else if c0.kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic };
-                let sub = if c0.pending { "Creating…".to_string() } else if gone { "Unavailable".to_string() }
+                let sub = if gone { "Unavailable".to_string() }
                     else if c0.cable.is_some() { match c0.apps.len() { 0 => "No apps".to_string(), 1 => c0.apps[0].name.clone(), n => format!("{n} apps") } }
                     else { crate::short_name(&c0.device.clone().unwrap_or_else(|| "Default".into())) };
                 tile(ui, Vec2::new(LABEL_W, TILE_H), c.tile, egui::Id::new(("chrow", ci)), |ui, _| {
@@ -158,7 +158,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
             let (cid, ncol) = (cfg.channels[ci].id.clone(), cfg.mixes.len());
             for mi in 0..ncol {
                 let mid = cfg.mixes[mi].id.clone();
-                let pending = cfg.channels[ci].pending || cfg.mixes[mi].pending;
+                let pending = false;
                 let off = unavailable.contains(&format!("c:{cid}")) || unavailable.contains(&format!("m:{mid}"));
                 let blocked = engine.as_ref().is_some_and(|h| h.route_blocked(&cid, &mid));
                 let Some(r) = cfg.routes.iter_mut().find(|r| r.channel == cid && r.mix == mid) else { continue };
