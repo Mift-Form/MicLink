@@ -44,6 +44,8 @@ pub enum JobDone {
     Channel { id: String, cname: String, cable: Result<Cable, String> },
     Output { id: String, cname: String, cable: Result<Cable, String> },
     Removed(Result<(), String>),
+    /// The cables that existed at start-up.
+    Cables(Vec<Cable>),
     /// A plugin finished its safety check and loaded (or not).
     Plugin { token: u64, path: String, fx: Result<Box<dyn Effect>, String> },
 }
@@ -282,9 +284,16 @@ impl App {
         eprintln!("[stress] step {step}: {vals:?}");
     }
 
-    /// Start-up housekeeping: re-create cables the service lost and drop stale "MicLink ..." cables no channel uses.
+    /// Start-up housekeeping: ask (in the background) which cables exist, see `drop_stale_cables`.
     fn reconcile_cables(&mut self) {
-        let Ok(existing) = cables::list() else { return };
+        let (tx, ctx) = (self.jobs_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || { if let Ok(list) = cables::list() { let _ = tx.send(JobDone::Cables(list)); ctx.request_repaint(); } });
+    }
+
+    /// Drop "MicLink ..." cables that no channel uses.
+    fn drop_stale_cables(&mut self, existing: Vec<Cable>) {
+        // a cable being created right now is not in the setup yet
+        if self.cfg.channels.iter().any(|c| c.pending) || self.cfg.mixes.iter().any(|m| m.pending) { return; }
         let used: HashSet<String> = self.cfg.channels.iter().filter_map(|c| c.cable.as_ref()).chain(self.cfg.mixes.iter().filter_map(|m| m.cable.as_ref())).map(|c| c.serial.clone()).collect();
         for c in &existing {
             if c.name.starts_with("MicLink ") && !used.contains(&c.serial) { self.spawn_job(Job::RemoveCable(c.serial.clone())); }
@@ -400,6 +409,7 @@ impl App {
                     }
                 }
                 JobDone::Plugin { token, path, fx } => self.plugin_loaded(token, path, fx),
+                JobDone::Cables(list) => self.drop_stale_cables(list),
                 JobDone::Removed(r) => if let Err(e) = r { self.error = Some(e); },
             }
         }
