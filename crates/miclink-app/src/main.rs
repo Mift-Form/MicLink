@@ -53,6 +53,8 @@ pub enum JobDone {
 /// Things the UI asks for during a frame; applied after drawing.
 #[derive(Default)]
 pub struct Pending {
+    /// a strip dragged to another place: (is an output, from, to)
+    pub moved: Option<(bool, usize, usize)>,
     pub structural: bool,
     pub live: bool,
     pub router_dirty: bool,
@@ -78,7 +80,12 @@ pub struct Pending {
     pub add_effect: Option<FxCfg>,
 }
 
+/// A channel (row) or output (column) being dragged to reorder it.
+pub struct Drag { pub column: bool, pub id: String, /// pointer position inside its tile, along the axis it moves on
+    pub grab: f32 }
+
 pub struct App {
+    pub drag: Option<Drag>,
     ctx: egui::Context,
     pub cfg: Config,
     pub path: PathBuf,
@@ -125,7 +132,7 @@ pub struct App {
     pub popup: Option<Popup>,
     pub edit_tab: usize,
     pub selftest: Option<std::time::Instant>,
-    /// Test hook: MICLINK_CLICKS="ms:x,y;..." clicks inside the window without touching the real mouse.
+    /// Test hook: MICLINK_CLICKS="ms:x,y;..." clicks inside the window without touching the real mouse (~ moves, + presses, - releases).
     clicks: std::collections::VecDeque<(u128, egui::Pos2, Option<bool>)>,
     born: std::time::Instant,
     /// Test hook, see `run_stress`.
@@ -196,9 +203,9 @@ fn scripted_clicks() -> std::collections::VecDeque<(u128, egui::Pos2, Option<boo
     let spec = std::env::var("MICLINK_CLICKS").unwrap_or_default();
     spec.split(';').filter_map(|c| {
         let (at, xy) = c.split_once(':')?;
-        let (x, y) = xy.trim_start_matches('~').split_once(',')?;
-        Some((at.parse::<u128>().ok()?, egui::pos2(x.parse().ok()?, y.parse().ok()?), xy.starts_with('~')))
-    }).flat_map(|(at, p, hover)| if hover { vec![(at, p, None)] } else { vec![(at, p, Some(true)), (at + 80, p, Some(false))] }).collect()
+        let (x, y) = xy.trim_start_matches(['~', '+', '-']).split_once(',')?;
+        Some((at.parse::<u128>().ok()?, egui::pos2(x.parse().ok()?, y.parse().ok()?), xy.chars().next()?))
+    }).flat_map(|(at, p, kind)| match kind { '~' => vec![(at, p, None)], '+' => vec![(at, p, Some(true))], '-' => vec![(at, p, Some(false))], _ => vec![(at, p, Some(true)), (at + 80, p, Some(false))] }).collect()
 }
 
 impl App {
@@ -233,7 +240,7 @@ impl App {
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs_rx: None, devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
             create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, born: std::time::Instant::now(), clicks: scripted_clicks(), icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
-            sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None, logged_error: None,
+            sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None, logged_error: None, drag: None,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
         app.start_scan();
@@ -444,6 +451,11 @@ impl App {
     fn structure(&self) -> String {
         let mut c = self.persistable();
         c.vst2_dirs.clear();
+        // the order strips are shown in is of no interest to the engine
+        c.channels.sort_by(|a, b| a.id.cmp(&b.id));
+        c.mixes.sort_by(|a, b| a.id.cmp(&b.id));
+        c.routes.sort_by(|a, b| (&a.channel, &a.mix).cmp(&(&b.channel, &b.mix)));
+        for x in &mut c.channels { x.hue = None; }
         for x in &mut c.channels { x.volume = 0.0; x.muted = false; x.name.clear(); x.apps.clear(); x.fx_on.clear(); }
         for x in &mut c.mixes { x.volume = 0.0; x.muted = false; x.name.clear(); x.fx_on.clear(); }
         for x in &mut c.routes { x.gain = 0.0; x.muted = false; x.enabled = None; x.fx_on.clear(); }
@@ -739,6 +751,11 @@ impl App {
     }
 
     pub fn apply(&mut self, p: Pending) {
+        if let Some((column, from, to)) = p.moved {
+            if column { self.cfg.move_mix(from, to); } else { self.cfg.move_channel(from, to); }
+            self.window_when_ready = None; // it points at a position
+            self.save = true;
+        }
         if let Some(t) = p.fx { self.edit_open = Some(t); self.edit_tab = 1; }
         if let Some(t) = p.edit { self.edit_open = Some(t); self.edit_tab = 0; }
         if p.toggle_settings { self.settings_open = !self.settings_open; }

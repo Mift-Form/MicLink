@@ -1,8 +1,8 @@
 //! Main screen: sidebar, title with the "listening to" controls, and the inputs x outputs matrix.
 //! Every strip uses the same fixed slots (icon | name | mute | fader | action) so rows line up exactly,
 //! and crosspoint content is centred in its tile.
-use crate::theme::{activity_color, appear, caption, ease, fader, glyph_at, glyph_button, grow, icon_tile, left_label, lerp_color, p, strip_icon, tile, tile_hue, Glyph};
-use crate::{App, Pending, Popup, Target};
+use crate::theme::{activity_color, appear, caption, ease, fader, glide, glyph_at, glyph_button, grow, icon_tile, left_label, lerp_color, p, strip_icon, tile, tile_hue, Glyph};
+use crate::{App, Drag, Pending, Popup, Target};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
 use miclink_core::config::SourceKind;
 
@@ -65,6 +65,29 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     });
 }
 
+/// Where a strip in slot `index` of `n` is drawn, relative to its slot. The dragged one follows the pointer along
+/// its axis only (`pointer` is its wanted position, counted from the first slot) and asks to move when it passes
+/// half of a neighbour; the others glide to their new slots.
+fn slide(ctx: &egui::Context, id: egui::Id, index: usize, n: usize, step: f32, pointer: Option<f32>) -> (f32, Option<usize>) {
+    let slot = index as f32 * step;
+    match pointer {
+        Some(at) => {
+            let at = at.clamp(0.0, n.saturating_sub(1) as f32 * step);
+            let to = (at / step).round() as usize;
+            (glide(ctx, id, at, true) - slot, (to != index).then_some(to))
+        }
+        None => (glide(ctx, id, slot, false) - slot, None),
+    }
+}
+
+/// Starts dragging a strip from its own tile: a click still opens it.
+fn pick_up(ui: &egui::Ui, tile: &egui::Response, column: bool, id: &str, drag: &mut Option<Drag>) {
+    if !tile.drag_started_by(egui::PointerButton::Primary) { return; }
+    let Some(at) = ui.input(|i| i.pointer.press_origin()) else { return };
+    let grab = if column { at.x - tile.rect.left() } else { at.y - tile.rect.top() };
+    *drag = Some(Drag { column, id: id.to_string(), grab });
+}
+
 fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     let c = p(ui);
     let dark = ui.visuals().dark_mode;
@@ -73,6 +96,13 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
 
     // icons of the first app of each category channel (loaded once, cached)
     let chan_icons: Vec<Option<egui::TextureId>> = (0..app.cfg.channels.len()).map(|i| app.cfg.channels[i].apps.first().and_then(|a| a.path.clone()).and_then(|p| app.icon(&ctx, &p))).collect();
+
+    // a strip being dragged, until the button is let go
+    if app.drag.is_some() && !ctx.input(|i| i.pointer.primary_down()) { app.drag = None; }
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    let hues = app.cfg.channel_hues();
+    let (ncol, nrow) = (app.cfg.mixes.len(), app.cfg.channels.len());
+    let (mut dx, mut col_lifted) = (vec![0.0; ncol], vec![false; ncol]);
 
     // axis labels, each right above what it names: "Outputs" over the columns, "Inputs" over the first row
     ui.horizontal(|ui| {
@@ -85,14 +115,23 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, TILE_H), Sense::hover());
         ui.painter().text(r.left_bottom(), egui::Align2::LEFT_BOTTOM, "Inputs", egui::FontId::proportional(12.0), c.muted);
-        for mi in 0..app.cfg.mixes.len() {
+        let first = ui.cursor().left();
+        for mi in 0..ncol {
+            let id = &app.cfg.mixes[mi].id;
+            let held = app.drag.as_ref().filter(|d| d.column && d.id == *id).and_then(|d| Some(pointer?.x - d.grab - first));
+            let (off, to) = slide(&ctx, egui::Id::new(("mixat", id)), mi, ncol, CELL_W + GAP, held);
+            (dx[mi], col_lifted[mi]) = (off, held.is_some());
+            if let Some(to) = to { pend.moved = Some((true, mi, to)); }
             let m = &app.cfg.mixes[mi];
             let level = *app.peaks.get(&format!("mix:{}", m.id)).unwrap_or(&-90.0);
             let gone = app.unavailable.contains(&format!("m:{}", m.id));
             let sub = if gone { "Unavailable".to_string() } else if m.cable.is_some() { "Virtual output".to_string() } else { crate::short_name(&m.device.clone().unwrap_or_else(|| "System default".into())) };
             let glyph = if m.cable.is_some() || m.pending { Glyph::Apps } else { Glyph::Headphones };
-            grow(ui, Vec2::new(CELL_W, TILE_H), Vec2::new(col_t[mi], 1.0), |ui| {
-                let (bg, _) = tile(ui, Vec2::new(CELL_W, TILE_H), c.tile, egui::Id::new(("mixhead", mi)), |ui, _| {
+            let mid = m.id.clone();
+            grow(ui, Vec2::new(CELL_W, TILE_H), Vec2::new(col_t[mi], 1.0), Vec2::new(dx[mi], 0.0), col_lifted[mi], |ui| {
+                // keep the dragged column in view when there are more than fit
+                if col_lifted[mi] { if let Some(at) = pointer { ui.scroll_to_rect(Rect::from_min_size(Pos2::new(ui.max_rect().left(), at.y), Vec2::new(CELL_W, 1.0)), None); } }
+                let (bg, _) = tile(ui, Vec2::new(CELL_W, TILE_H), c.tile, egui::Id::new(("mixhead", &mid)), |ui, _| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     if icon_tile(ui, ICON, c.text, glyph, c.bg).clicked() { pend.edit = Some(Target::Mix(mi)); }
                     ui.add_space(10.0);
@@ -108,6 +147,8 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, BTN), Sense::hover());
                     glyph_at(ui, r.center(), Glyph::Bars, activity_color(ui, level));
                 });
+                let bg = bg.interact(Sense::click_and_drag());
+                pick_up(ui, &bg, true, &mid, &mut app.drag);
                 if bg.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { pend.edit = Some(Target::Mix(mi)); }
             });
         }
@@ -118,13 +159,19 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     });
 
     // ---- input rows
-    for ci in 0..app.cfg.channels.len() {
+    let first = ui.cursor().top();
+    for ci in 0..nrow {
         let row_icon = chan_icons[ci];
         let t_in = appear(&ctx, egui::Id::new(("rowin", &app.cfg.channels[ci].id)), 0.32);
         let row_w = LABEL_W + app.cfg.mixes.len() as f32 * (CELL_W + GAP);
-        grow(ui, Vec2::new(row_w, TILE_H), Vec2::new(1.0, t_in), |ui| {
-            let hue = tile_hue(ci, dark);
-            let App { cfg, engine, peaks, unavailable, .. } = &mut *app;
+        let id = &app.cfg.channels[ci].id;
+        let held = app.drag.as_ref().filter(|d| !d.column && d.id == *id).and_then(|d| Some(pointer?.y - d.grab - first));
+        let (dy, to) = slide(&ctx, egui::Id::new(("rowat", id)), ci, nrow, TILE_H + GAP, held);
+        if let Some(to) = to { pend.moved = Some((false, ci, to)); }
+        grow(ui, Vec2::new(row_w, TILE_H), Vec2::new(1.0, t_in), Vec2::new(0.0, dy), held.is_some(), |ui| {
+            if held.is_some() { if let Some(at) = pointer { ui.scroll_to_rect(Rect::from_min_size(Pos2::new(at.x, ui.max_rect().top()), Vec2::new(1.0, TILE_H)), None); } }
+            let hue = tile_hue(hues[ci] as usize, dark);
+            let App { cfg, engine, peaks, unavailable, drag, .. } = &mut *app;
             let level = *peaks.get(&format!("channel:{}", cfg.channels[ci].id)).unwrap_or(&-90.0);
             {
                 let c0 = &mut cfg.channels[ci];
@@ -133,7 +180,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                 let sub = if gone { "Unavailable".to_string() }
                     else if c0.cable.is_some() { match c0.apps.len() { 0 => "No apps".to_string(), 1 => c0.apps[0].name.clone(), n => format!("{n} apps") } }
                     else { crate::short_name(&c0.device.clone().unwrap_or_else(|| "Default".into())) };
-                let (bg, ()) = tile(ui, Vec2::new(LABEL_W, TILE_H), c.tile, egui::Id::new(("chrow", ci)), |ui, _| {
+                let (bg, ()) = tile(ui, Vec2::new(LABEL_W, TILE_H), c.tile, egui::Id::new(("chrow", &c0.id)), |ui, _| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let fill = if c0.muted { c.track } else { hue };
                     let ink = if c0.muted { c.muted } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
@@ -155,7 +202,9 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     ui.add_space(8.0);
                     if glyph_button(ui, Glyph::Bars, Some(activity_color(ui, level)), "Effects").clicked() { pend.fx = Some(Target::Channel(ci)); }
                 });
-                // anywhere else on the channel opens its settings
+                // anywhere else on the channel opens its settings; dragging it moves the row
+                let bg = bg.interact(Sense::click_and_drag());
+                pick_up(ui, &bg, false, &c0.id, drag);
                 if bg.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { pend.edit = Some(Target::Channel(ci)); }
             }
             let (cid, ncol) = (cfg.channels[ci].id.clone(), cfg.mixes.len());
@@ -165,10 +214,10 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                 let blocked = engine.as_ref().is_some_and(|h| h.route_blocked(&cid, &mid));
                 let Some(r) = cfg.routes.iter_mut().find(|r| r.channel == cid && r.mix == mid) else { continue };
                 let on = r.enabled.unwrap_or(r.gain > 0.0);
-                let tid = egui::Id::new(("cell", ci, mi));
+                let tid = egui::Id::new(("cell", &cid, &mid));
                 let red = ease(&ctx, tid.with("red"), on && r.muted && !blocked, 0.18);
                 let fill = if red > 0.01 { lerp_color(c.tile, c.danger_tile, red) } else { c.tile };
-                let bg = grow(ui, Vec2::new(CELL_W, TILE_H), Vec2::new(col_t[mi], 1.0), |ui| {
+                let bg = grow(ui, Vec2::new(CELL_W, TILE_H), Vec2::new(col_t[mi], 1.0), Vec2::new(dx[mi], 0.0), col_lifted[mi], |ui| {
                 let (bg, ()) = tile(ui, Vec2::new(CELL_W, TILE_H), fill, tid, |ui, hovered| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     if off { caption(ui, "Unavailable"); return; }
@@ -239,6 +288,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
             });
             ui.add_space(14.0);
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| matrix(app, ui, pend));
+            if app.drag.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
         });
     });
 }

@@ -485,7 +485,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let is_category = matches!(t, Target::Channel(i) if cfg.channels[i].cable.is_some() || cfg.channels[i].pending);
     let first_tab = match t { Target::Channel(_) if is_category => "Apps", Target::Channel(_) => "Source", Target::Mix(_) | Target::Cell(..) => "Device" };
     let (hue, glyph, kind_text) = match t {
-        Target::Channel(i) => (tile_hue(i, dark), if is_category { Glyph::Apps } else if cfg.channels[i].kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic }, if is_category { "Category" } else { "Input" }),
+        Target::Channel(i) => (tile_hue(cfg.channel_hues()[i] as usize, dark), if is_category { Glyph::Apps } else if cfg.channels[i].kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic }, if is_category { "Category" } else { "Input" }),
         Target::Mix(i) | Target::Cell(_, i) => (c.text, if cfg.mixes[i].cable.is_some() { Glyph::Apps } else { Glyph::Headphones }, if cfg.mixes[i].cable.is_some() { "Virtual output" } else { "Output" }),
     };
     let ink = if matches!(t, Target::Mix(_) | Target::Cell(..)) { c.bg } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };

@@ -322,12 +322,34 @@ pub fn appear(ctx: &egui::Context, id: egui::Id, secs: f32) -> f32 {
     1.0 - (1.0 - t).powi(3) // ease-out: quick start, soft landing, slow enough to be seen
 }
 
-/// A fixed-size tile that unfolds: `k` is how much of its width and height is there yet (1 = all).
-pub fn grow<R>(ui: &mut egui::Ui, full: Vec2, k: Vec2, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+/// Where something that glides towards `target` is right now. It starts there when it (re)appears; `held` puts it
+/// there at once (while it follows the pointer).
+pub fn glide(ctx: &egui::Context, id: egui::Id, target: f32, held: bool) -> f32 {
+    let pass = ctx.cumulative_pass_nr();
+    let dt = ctx.input(|i| i.stable_dt).min(0.05) / slowmo();
+    let (now, moving) = ctx.data_mut(|d| {
+        let s = d.get_temp_mut_or_insert_with(id, || (target, pass));
+        if held || reduced_motion() || pass > s.1 + 1 { s.0 = target; }
+        else { s.0 += (target - s.0) * (1.0 - (-18.0 * dt).exp()); if (target - s.0).abs() < 0.5 { s.0 = target; } }
+        s.1 = pass;
+        (s.0, s.0 != target)
+    });
+    if moving { ctx.request_repaint(); }
+    now
+}
+
+/// A fixed-size tile that unfolds: `k` is how much of its width and height is there yet (1 = all). It is drawn
+/// `offset` away from its place in the layout; `lifted` draws it above the others, outlined (it is being dragged).
+pub fn grow<R>(ui: &mut egui::Ui, full: Vec2, k: Vec2, offset: Vec2, lifted: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let (r, _) = ui.allocate_exact_size(full * k, Sense::hover());
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(r.min, full)).layout(egui::Layout::left_to_right(egui::Align::Min)));
-    if k.x < 1.0 || k.y < 1.0 { child.set_clip_rect(r.intersect(ui.clip_rect())); child.multiply_opacity(k.x.min(k.y)); }
-    add(&mut child)
+    let at = Rect::from_min_size(r.min + offset, full);
+    let mut builder = egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Min));
+    if lifted { builder = builder.layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("lifted"))); }
+    let mut child = ui.new_child(builder);
+    if k.x < 1.0 || k.y < 1.0 { child.set_clip_rect(r.translate(offset).intersect(ui.clip_rect())); child.multiply_opacity(k.x.min(k.y)); }
+    let out = add(&mut child);
+    if lifted { let c = p(&child); child.painter().rect_stroke(at, 12.0, Stroke::new(1.5, c.accent), egui::StrokeKind::Outside); }
+    out
 }
 
 /// The same for a block whose height is only known once drawn (cards in a list): it opens downwards, pushing the rest.

@@ -49,6 +49,9 @@ pub struct ChannelCfg {
     /// Per-effect on/off (missing entries = on).
     #[serde(default)]
     pub fx_on: Vec<bool>,
+    /// Colour of the channel, fixed once channels are reordered so that it moves with its channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,7 +175,7 @@ fn d_gate_release() -> f32 { 150.0 }
 
 impl ChannelCfg {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], fx_on: vec![], cable: None, apps: vec![], pending: false }
+        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], fx_on: vec![], cable: None, apps: vec![], pending: false, hue: None }
     }
 }
 
@@ -219,6 +222,31 @@ impl Config {
             anyhow::ensure!(self.mixes.iter().any(|m| m.id == r.mix), "route references unknown mix '{}'", r.mix);
         }
         Ok(())
+    }
+
+    /// Colour number of each channel: the stored one, or else the lowest one not taken.
+    pub fn channel_hues(&self) -> Vec<u8> {
+        let mut used: Vec<u8> = self.channels.iter().filter_map(|c| c.hue).collect();
+        self.channels.iter().map(|c| c.hue.unwrap_or_else(|| {
+            let h = (0..=u8::MAX).find(|h| !used.contains(h)).unwrap_or(0);
+            used.push(h);
+            h
+        })).collect()
+    }
+
+    /// Move a channel to another row; it keeps its colour, and so do the others.
+    pub fn move_channel(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.channels.len() || to >= self.channels.len() { return; }
+        for (i, h) in self.channel_hues().into_iter().enumerate() { self.channels[i].hue = Some(h); }
+        let c = self.channels.remove(from);
+        self.channels.insert(to, c);
+    }
+
+    /// Move an output to another column.
+    pub fn move_mix(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.mixes.len() || to >= self.mixes.len() { return; }
+        let m = self.mixes.remove(from);
+        self.mixes.insert(to, m);
     }
 
     /// Starter config for the Elgato Wave:3: mic -> headphones monitoring.
@@ -281,6 +309,20 @@ mod tests {
         let back = Config::load(&p).unwrap();
         assert!(matches!(back.channels[0].fx[1], FxCfg::Vst2 { .. }) && back.channels[0].fx.len() == 3);
         assert_eq!(back.channels[0].fx_on, vec![true, false, true]);
+    }
+
+    #[test]
+    fn moved_channels_keep_their_colour() {
+        let mut c = Config::wave3_default();
+        c.channels = ["a", "b", "c"].iter().map(|x| ChannelCfg::new(*x, *x)).collect();
+        c.move_channel(0, 2);
+        let now: Vec<_> = c.channels.iter().map(|x| x.id.as_str()).zip(c.channel_hues()).collect();
+        assert_eq!(now, [("b", 1), ("c", 2), ("a", 0)]);
+        c.channels.remove(0);
+        c.channels.push(ChannelCfg::new("d", "d"));
+        assert_eq!(c.channel_hues(), [2, 0, 1], "a new channel takes a free colour");
+        c.move_channel(5, 0);
+        assert_eq!(c.channels.len(), 3);
     }
 
     #[test]
