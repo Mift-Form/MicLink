@@ -47,11 +47,11 @@ pub fn pal(dark: bool) -> Pal {
     if glass() {
         let a = Color32::from_rgba_unmultiplied;
         if dark {
-            p.bg = a(14, 14, 18, 210); p.sidebar = a(0, 0, 0, 186); p.tile = a(255, 255, 255, 17); p.tile_hover = a(255, 255, 255, 32); p.tile_border = a(255, 255, 255, 30);
-            p.card = a(255, 255, 255, 15); p.elevated = a(28, 28, 33, 238); p.raised = a(255, 255, 255, 26); p.border = a(255, 255, 255, 34); p.danger_tile = a(255, 96, 86, 62);
+            p.bg = a(16, 16, 20, 228); p.sidebar = a(0, 0, 0, 205); p.tile = a(255, 255, 255, 17); p.tile_hover = a(255, 255, 255, 32); p.tile_border = a(255, 255, 255, 30);
+            p.card = a(255, 255, 255, 15); p.elevated = a(30, 30, 35, 255); p.raised = a(255, 255, 255, 26); p.border = a(255, 255, 255, 34); p.danger_tile = a(255, 96, 86, 62);
         } else {
-            p.bg = a(246, 246, 249, 184); p.sidebar = a(255, 255, 255, 156); p.tile = a(255, 255, 255, 150); p.tile_hover = a(255, 255, 255, 214); p.tile_border = a(0, 0, 0, 20);
-            p.card = a(255, 255, 255, 120); p.elevated = a(252, 252, 255, 242); p.raised = a(255, 255, 255, 170); p.border = a(0, 0, 0, 26); p.danger_tile = a(214, 64, 54, 44);
+            p.bg = a(246, 246, 249, 218); p.sidebar = a(236, 236, 240, 200); p.tile = a(255, 255, 255, 150); p.tile_hover = a(255, 255, 255, 214); p.tile_border = a(0, 0, 0, 20);
+            p.card = a(255, 255, 255, 120); p.elevated = a(252, 252, 255, 255); p.raised = a(255, 255, 255, 170); p.border = a(0, 0, 0, 26); p.danger_tile = a(214, 64, 54, 44);
         }
     }
     p.surface = p.tile;
@@ -451,4 +451,23 @@ pub fn strip_icon(ui: &mut egui::Ui, size: f32, tex: Option<egui::TextureId>, fi
         }
         None => icon_tile(ui, size, fill, glyph, ink),
     }
+}
+
+/// Pill switch with a gliding knob: `label` on the left, switch on the right. Returns true when toggled.
+pub fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
+    let c = p(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut changed = false;
+    if resp.clicked() { *on = !*on; changed = true; }
+    let t = ease(ui.ctx(), resp.id.with("on"), *on, 0.18);
+    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
+    ui.painter().rect_filled(rect, 10.0, c.tile_hover.gamma_multiply(hv * 0.6));
+    ui.painter().text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), c.text);
+    let sw = Rect::from_center_size(rect.right_center() - Vec2::new(36.0, 0.0), Vec2::new(40.0, 22.0));
+    ui.painter().rect_filled(sw, 11.0, lerp_color(c.track, c.accent, t));
+    let knob_x = sw.left() + 11.0 + (sw.width() - 22.0) * t;
+    ui.painter().circle_filled(Pos2::new(knob_x, sw.center().y), 8.5, if ui.visuals().dark_mode && t > 0.5 { Color32::from_rgb(0x0B, 0x12, 0x20) } else { Color32::WHITE });
+    if resp.has_focus() { ui.painter().rect_stroke(rect, 10.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside); }
+    changed
 }

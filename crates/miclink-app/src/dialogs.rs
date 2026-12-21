@@ -1,6 +1,6 @@
 //! Floating UI: menus (create channel / output / add app), the channel editor and Settings.
 //! Dialogs are opaque (own colour, border, dimmed backdrop) and animate in; effects get one hue each.
-use crate::theme::{appear, caption, ease, fx_color, glyph_at, glyph_button, icon_tile, lerp_color, level_bar, p, paint_texture, param_slider, reset_appear, spinner, tile_hue, Glyph, Pal};
+use crate::theme::{appear, caption, ease, fx_color, toggle, glyph_at, glyph_button, icon_tile, lerp_color, level_bar, p, paint_texture, param_slider, reset_appear, spinner, tile_hue, Glyph, Pal};
 use crate::{kind_of, App, Pending, Popup, Target};
 use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureId, Vec2};
 use miclink_core::autostart;
@@ -148,32 +148,47 @@ fn draw_settings(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     if !app.settings_open { return; }
     let c = pal_of(ctx);
     let t = appear(ctx, egui::Id::new("settings_in"), 0.18);
-    let mut open = true;
-    egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(360.0).frame(dialog_frame(&c, t)).show(ctx, |ui| {
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none() && app.edit_open.is_none();
+    egui::Window::new("settings").title_bar(false).resizable(false).collapsible(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, (1.0 - t) * 12.0]).fixed_size([420.0, 0.0]).frame(dialog_frame(&c, t)).show(ctx, |ui| {
         ui.set_opacity(t);
-        if ui.checkbox(&mut app.autostart, "Start with Windows").changed() {
-            let r = if app.autostart {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Settings").strong().size(18.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if glyph_button(ui, Glyph::Close, None, "Close").clicked() { close = true; } });
+        });
+        ui.add_space(8.0);
+        let mut auto = app.autostart;
+        if toggle(ui, &mut auto, "Start with Windows") {
+            let r = if auto {
                 std::env::current_exe().map(|e| format!("\"{}\"", e.display())).map_err(Into::into).and_then(|c| autostart::enable(&c))
             } else { autostart::disable() };
-            if let Err(e) = r { app.error = Some(format!("autostart: {e}")); app.autostart = !app.autostart; }
-            app.cfg.autostart = app.autostart; pend.live = true;
+            match r { Ok(()) => { app.autostart = auto; app.cfg.autostart = auto; pend.live = true; } Err(e) => app.error = Some(format!("autostart: {e}")) }
         }
-        if ui.checkbox(&mut app.cfg.auto_update, "Update automatically").changed() { pend.live = true; }
-        if ui.checkbox(&mut app.cfg.glass, "Glass effect (blur behind the window)").changed() { pend.live = true; }
-        ui.add_space(4.0);
+        if toggle(ui, &mut app.cfg.auto_update, "Update automatically") { pend.live = true; }
+        if toggle(ui, &mut app.cfg.glass, "Glass effect on the window") { pend.live = true; }
+        ui.add_space(6.0);
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, c.tile_border));
+        ui.add_space(10.0);
         let st = app.upd.lock().unwrap().0.clone();
         ui.horizontal(|ui| {
-            caption(ui, format!("Version {}{}", miclink_core::update::VERSION, if st.is_empty() { String::new() } else { format!(" · {st}") }));
-            if ui.button("Check for updates").clicked() { let _ = app.upd_check.send(()); }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(format!("MicLink {}", miclink_core::update::VERSION)).size(14.0));
+                caption(ui, if st.is_empty() { "Updates are checked at start and every 6 hours".to_string() } else { st });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if ui.button("Check now").clicked() { let _ = app.upd_check.send(()); } });
         });
-        ui.separator();
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("Restart audio engine").clicked() { pend.structural = true; }
-            if app.xruns > 0 { caption(ui, format!("{} glitches so far", app.xruns)); }
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Audio engine").size(14.0));
+                caption(ui, if app.xruns > 0 { format!("{} glitches so far", app.xruns) } else { "Running without glitches".to_string() });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if ui.button("Restart").clicked() { pend.structural = true; } });
         });
-        if let Some(e) = app.router.last_error() { caption(ui, format!("App routing: {e}")); }
+        if let Some(e) = app.router.last_error() { ui.add_space(6.0); caption(ui, format!("App routing: {e}")); }
     });
-    if !open { app.settings_open = false; reset_appear(ctx, egui::Id::new("settings_in")); }
+    if close { app.settings_open = false; reset_appear(ctx, egui::Id::new("settings_in")); }
 }
 
 /// Source picker for plain input channels (microphones first, then playback devices captured as loopback).
@@ -399,21 +414,21 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 let name = match t { Target::Channel(i) => &mut cfg.channels[i].name, Target::Mix(i) => &mut cfg.mixes[i].name };
                 if ui.add(egui::TextEdit::singleline(name).desired_width(300.0).font(egui::FontId::proportional(16.0)).margin(egui::Margin::symmetric(12, 8))).changed() { pend.live = true; }
                 caption(ui, kind_text);
-                ui.add_space(14.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(300.0, 176.0), Sense::hover());
-                let tile_r = Rect::from_center_size(rect.center(), Vec2::splat(168.0));
+                ui.add_space(22.0);
+                // identity: the app's own icon straight on the dialog (no second container), else a flat hue tile
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(300.0, 150.0), Sense::hover());
+                let tile_r = Rect::from_center_size(rect.center(), Vec2::splat(132.0));
                 match first_icon {
-                    Some(tex) => {
-                        ui.painter().rect_filled(tile_r, 28.0, c.card);
-                        paint_texture(ui.painter(), tex, Rect::from_center_size(tile_r.center(), Vec2::splat(104.0)));
-                    }
-                    None => { ui.painter().rect_filled(tile_r, 28.0, hue); crate::theme::glyph_scaled(ui, tile_r.center(), glyph, ink.gamma_multiply(0.6), 5.0); }
+                    Some(tex) => paint_texture(ui.painter(), tex, tile_r),
+                    None => { ui.painter().rect_filled(tile_r, 34.0, hue); crate::theme::glyph_scaled(ui, tile_r.center(), glyph, ink.gamma_multiply(0.6), 4.2); }
                 }
-                if pending_strip { spinner(ui, tile_r.right_top() + Vec2::new(-16.0, 16.0), 8.0, c.text); }
-                ui.add_space(16.0);
-                caption(ui, "Level");
+                if pending_strip { spinner(ui, tile_r.right_top() + Vec2::new(10.0, -2.0), 8.0, c.text); }
+                ui.add_space(22.0);
+                // live level, right under the identity
                 ui.horizontal(|ui| {
-                    level_bar(ui, strip_level, 226.0, 8.0);
+                    ui.label(RichText::new("Level").size(12.0).color(c.muted));
+                    ui.add_space(6.0);
+                    level_bar(ui, strip_level, 176.0, 8.0);
                     ui.label(RichText::new(if strip_level <= -89.0 { "-inf".to_string() } else { format!("{strip_level:.0} dB") }).size(12.0).monospace().color(c.muted));
                 });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {

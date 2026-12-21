@@ -99,6 +99,12 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     // icons of the first app of each category channel (loaded once, cached)
     let chan_icons: Vec<Option<egui::TextureId>> = (0..app.cfg.channels.len()).map(|i| app.cfg.channels[i].apps.first().and_then(|a| a.path.clone()).and_then(|p| app.icon(&ctx, &p))).collect();
 
+    // axis labels: rows are inputs, columns are outputs
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(LABEL_W, 14.0), Sense::hover());
+        ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, "Inputs", egui::FontId::proportional(12.0), c.muted);
+        caption(ui, "Outputs");
+    });
     // ---- output columns
     ui.horizontal(|ui| {
         ui.add_space(LABEL_W);
