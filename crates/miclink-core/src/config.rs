@@ -45,6 +45,9 @@ pub struct ChannelCfg {
     pub pending: bool,
     #[serde(default)]
     pub fx: Vec<FxCfg>,
+    /// Per-effect on/off (missing entries = on).
+    #[serde(default)]
+    pub fx_on: Vec<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +63,8 @@ pub struct MixCfg {
     pub muted: bool,
     #[serde(default)]
     pub fx: Vec<FxCfg>,
+    #[serde(default)]
+    pub fx_on: Vec<bool>,
     /// Output category: a cable whose playback side this mix plays on (apps like OBS record from its recording side).
     #[serde(default)]
     pub cable: Option<CableRef>,
@@ -150,13 +155,13 @@ fn d_gate_release() -> f32 { 150.0 }
 
 impl ChannelCfg {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], cable: None, apps: vec![], pending: false }
+        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], fx_on: vec![], cable: None, apps: vec![], pending: false }
     }
 }
 
 impl MixCfg {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        MixCfg { id: id.into(), name: name.into(), device: None, volume: 1.0, muted: false, fx: vec![], cable: None, pending: false }
+        MixCfg { id: id.into(), name: name.into(), device: None, volume: 1.0, muted: false, fx: vec![], fx_on: vec![], cable: None, pending: false }
     }
 }
 

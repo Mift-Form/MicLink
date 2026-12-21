@@ -8,6 +8,9 @@ pub trait Effect: Send {
     fn save_state(&mut self) -> Option<Vec<u8>> { None }
     /// Handle to the live plugin, to open its editor (VST3 only).
     fn vst3_plugin(&self) -> Option<std::sync::Arc<std::sync::Mutex<vst3_host::Plugin>>> { None }
+    /// Bypass switch: a disabled effect passes audio through untouched.
+    fn set_enabled(&mut self, _on: bool) {}
+    fn enabled(&self) -> bool { true }
     /// `buf` is interleaved stereo (L,R,L,R...).
     fn process(&mut self, buf: &mut [f32]);
 }
@@ -24,10 +27,21 @@ pub fn build_effect(cfg: &FxCfg, sample_rate: f32) -> anyhow::Result<Box<dyn Eff
         FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
             Box::new(Compressor::new(*threshold_db, *ratio, *attack_ms, *release_ms, *makeup_db))
         }
-        FxCfg::Vst3 { path, state } => return Ok(Box::new(crate::vst3::Vst3Fx::load(path, state.as_deref(), sample_rate)?)),
+        FxCfg::Vst3 { path, state } => return Ok(Box::new(Switchable { inner: Box::new(crate::vst3::Vst3Fx::load(path, state.as_deref(), sample_rate)?), on: true })),
     };
     fx.prepare(sample_rate);
-    Ok(fx)
+    Ok(Box::new(Switchable { inner: fx, on: true }))
+}
+
+/// Wraps every effect so it can be switched off without removing it.
+struct Switchable { inner: Box<dyn Effect>, on: bool }
+impl Effect for Switchable {
+    fn prepare(&mut self, sr: f32) { self.inner.prepare(sr) }
+    fn process(&mut self, buf: &mut [f32]) { if self.on { self.inner.process(buf) } }
+    fn save_state(&mut self) -> Option<Vec<u8>> { self.inner.save_state() }
+    fn vst3_plugin(&self) -> Option<std::sync::Arc<std::sync::Mutex<vst3_host::Plugin>>> { self.inner.vst3_plugin() }
+    fn set_enabled(&mut self, on: bool) { self.on = on }
+    fn enabled(&self) -> bool { self.on }
 }
 
 struct GainFx { g: f32 }

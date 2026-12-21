@@ -149,7 +149,7 @@ pub fn setup(ctx: &egui::Context) {
 // ---------------------------------------------------------------- glyphs (drawn)
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Glyph { Apps, Trash, Search, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Device, Chevron }
+pub enum Glyph { ChevronUp, Apps, Trash, Search, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Device, Chevron }
 
 fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: f32) {
     let at = |x: f32, y: f32| Pos2::new(c.x + x * scale, c.y + y * scale);
@@ -171,6 +171,7 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: 
         Glyph::Plus => { painter.line_segment([at(-6.0, 0.0), at(6.0, 0.0)], st); painter.line_segment([at(0.0, -6.0), at(0.0, 6.0)], st); }
         Glyph::Close => { painter.line_segment([at(-5.0, -5.0), at(5.0, 5.0)], st); painter.line_segment([at(5.0, -5.0), at(-5.0, 5.0)], st); }
         Glyph::Chevron => { painter.add(egui::Shape::line(vec![at(-4.0, -2.0), at(0.0, 2.0), at(4.0, -2.0)], st)); }
+        Glyph::ChevronUp => { painter.add(egui::Shape::line(vec![at(-4.0, 2.0), at(0.0, -2.0), at(4.0, 2.0)], st)); }
         Glyph::Mic => {
             painter.rect_filled(Rect::from_min_max(at(-3.0, -8.0), at(3.0, 2.0)), 3.0 * scale, col);
             painter.add(egui::Shape::line(arc(0.0, 0.0, 6.0, 0.15, std::f32::consts::PI - 0.15, 12), st));
@@ -469,5 +470,21 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     let knob_x = sw.left() + 11.0 + (sw.width() - 22.0) * t;
     ui.painter().circle_filled(Pos2::new(knob_x, sw.center().y), 8.5, if ui.visuals().dark_mode && t > 0.5 { Color32::from_rgb(0x0B, 0x12, 0x20) } else { Color32::WHITE });
     if resp.has_focus() { ui.painter().rect_stroke(rect, 10.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside); }
+    changed
+}
+
+/// Compact on/off switch (no label) in the effect's own colour.
+pub fn switch(ui: &mut egui::Ui, on: &mut bool, accent: Color32) -> bool {
+    let c = p(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 24.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if *on { "On: click to bypass" } else { "Off: click to enable" });
+    let mut changed = false;
+    if resp.clicked() { *on = !*on; changed = true; }
+    let t = ease(ui.ctx(), resp.id.with("on"), *on, 0.18);
+    let sw = Rect::from_center_size(rect.center(), Vec2::new(40.0, 22.0));
+    ui.painter().rect_filled(sw, 11.0, lerp_color(c.track, accent, t));
+    let knob_x = sw.left() + 11.0 + (sw.width() - 22.0) * t;
+    ui.painter().circle_filled(Pos2::new(knob_x, sw.center().y), 8.5, if ui.visuals().dark_mode && t > 0.5 { Color32::from_rgb(0x0B, 0x12, 0x20) } else { Color32::WHITE });
+    if resp.has_focus() { ui.painter().rect_stroke(sw.expand(2.0), 13.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Inside); }
     changed
 }

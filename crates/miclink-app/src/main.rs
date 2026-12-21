@@ -22,7 +22,7 @@ use vst3_host::PluginWindow;
 
 /// A small floating menu anchored at a point (create channel, create output, add app).
 #[derive(Clone, Copy, PartialEq)]
-pub enum Popup { Channel(egui::Pos2), Output(egui::Pos2), AddApp(egui::Pos2) }
+pub enum Popup { Channel(egui::Pos2), Output(egui::Pos2), AddApp(egui::Pos2), AddEffect(egui::Pos2) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Target { Channel(usize), Mix(usize) }
@@ -59,6 +59,7 @@ pub struct Pending {
     pub new_output_device: Option<String>,
     pub remove: Option<Target>,
     pub popup: Option<Popup>,
+    pub add_effect: Option<FxCfg>,
 }
 
 pub struct App {
@@ -98,6 +99,8 @@ pub struct App {
     pub icons: HashMap<String, Option<egui::TextureHandle>>,
     /// cable names being created right now (so two quick adds never pick the same name)
     pub reserved: HashSet<String>,
+    /// effect cards currently expanded: (strip id, index)
+    pub fx_expanded: HashSet<(String, usize)>,
     /// (glass wanted, dark) last applied to the window
     pub glass_state: Option<(bool, bool)>,
     pub sys_check: std::time::Instant,
@@ -142,7 +145,7 @@ impl App {
                 Config::wave3_default()
             }
         };
-        if cfg.monitor.is_none() { cfg.monitor = Some(MonitorCfg { device: Some("Headphones (Elgato Wave:3)".into()), mix: None, volume: 1.0, muted: false }); }
+        cfg.monitor = None; // the "listening to" monitor is no longer part of the UI
         ensure_matrix(&mut cfg);
         let devs = devices::list().unwrap_or_default();
         let in_names = devs.iter().filter(|d| d.input && !d.output).map(|d| d.name.clone()).collect();
@@ -156,7 +159,7 @@ impl App {
             cfg, path, engine: None, error: None, restart: true, save: false, last_state_sync: std::time::Instant::now(), peaks: HashMap::new(), xruns: 0,
             in_names, out_names, plugins: vst3::scan(), editors: vec![], autostart: autostart::is_enabled(), fx_open: None, edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, busy: 0, unavailable: HashSet::new(),
-            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(),
+            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(),
             glass_state: None, sys_check: std::time::Instant::now(), sys_transparent: true,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
@@ -166,7 +169,8 @@ impl App {
             Ok("channel") => app.popup = Some(Popup::Channel(egui::pos2(252.0, 330.0))),
             Ok("output") => app.popup = Some(Popup::Output(egui::pos2(800.0, 150.0))),
             Ok("editor") => { app.edit_open = Some(Target::Channel(1)); }
-            Ok("effects") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; }
+            Ok("effects") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.fx_expanded.insert(("ch1".into(), 0)); }
+            Ok("addfx") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.popup = Some(Popup::AddEffect(egui::pos2(640.0, 640.0))); }
             Ok("settings") => app.settings_open = true,
             Ok("selftest") => {
                 app.selftest = Some(std::time::Instant::now());
@@ -431,6 +435,18 @@ impl App {
         self.spawn_job(Job::RemoveCable(serial));
     }
 
+    /// Add an effect to the strip being edited (live, plugins keep their state) and open its card.
+    fn add_effect_to_target(&mut self, fx: FxCfg) {
+        let Some(t) = self.edit_open else { return };
+        let (kind, id) = match t { Target::Channel(i) if i < self.cfg.channels.len() => (StripKind::Channel, self.cfg.channels[i].id.clone()), Target::Mix(i) if i < self.cfg.mixes.len() => (StripKind::Mix, self.cfg.mixes[i].id.clone()), _ => return };
+        if let Some(h) = self.engine.as_ref() { if let Err(e) = h.fx_add(kind, &id, &fx) { self.error = Some(e.to_string()); return; } }
+        let (list, on) = match t { Target::Channel(i) => { let c = &mut self.cfg.channels[i]; (&mut c.fx, &mut c.fx_on) } Target::Mix(i) => { let m = &mut self.cfg.mixes[i]; (&mut m.fx, &mut m.fx_on) } };
+        list.push(fx);
+        on.resize(list.len(), true);
+        self.fx_expanded.insert((id, list.len() - 1));
+        self.save = true;
+    }
+
     pub fn apply(&mut self, p: Pending) {
         if let Some(t) = p.fx { self.edit_open = Some(t); self.edit_tab = 1; }
         if let Some(t) = p.edit { self.edit_open = Some(t); self.edit_tab = 0; }
@@ -458,6 +474,7 @@ impl App {
             self.restart = true;
         }
         if let Some(t) = p.remove { self.remove_target(t); }
+        if let Some(fx) = p.add_effect { self.add_effect_to_target(fx); }
         if let Some(po) = p.popup { self.popup = Some(po); self.create_query.clear(); self.app_query.clear(); self.apps_refreshed = None; }
         if p.router_dirty { self.router_dirty = true; }
         if p.live { self.save = true; }

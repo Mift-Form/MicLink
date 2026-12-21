@@ -61,35 +61,6 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     });
 }
 
-/// "Listening to <mix> on <device>" + volume, on the right of the title.
-fn listening(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
-    let c = p(ui);
-    let App { cfg, engine, out_names, .. } = app;
-    let Some(mon) = cfg.monitor.as_mut() else { return };
-    let (mut toggled, mut changed) = (false, false);
-    changed |= fader(ui, &mut mon.volume, 90.0);
-    let (g, tint) = if mon.muted { (Glyph::SpeakerOff, Some(c.danger)) } else { (Glyph::Speaker, None) };
-    if glyph_button(ui, g, tint, if mon.muted { "Unmute" } else { "Mute" }).clicked() { mon.muted = !mon.muted; toggled = true; }
-    if toggled { pend.live = true; if let Some(h) = engine { h.set_monitor_mute(mon.muted); } }
-    if changed { pend.live = true; if let Some(h) = engine { h.set_monitor_volume(mon.volume); } }
-    let before = mon.device.clone();
-    let label = mon.device.clone().unwrap_or_else(|| "System default".into());
-    egui::ComboBox::from_id_salt("mondev").width(230.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
-        ui.selectable_value(&mut mon.device, None, "System default");
-        for n in out_names.iter() { ui.selectable_value(&mut mon.device, Some(n.clone()), n); }
-    });
-    if mon.device != before { pend.structural = true; }
-    caption(ui, "on");
-    let cur = mon.mix.as_ref().and_then(|id| cfg.mixes.iter().find(|m| &m.id == id)).map(|m| m.name.clone()).unwrap_or_else(|| "No mix selected".into());
-    egui::ComboBox::from_id_salt("monmix").selected_text(RichText::new(cur).size(13.0)).show_ui(ui, |ui| {
-        let mut sel = mon.mix.clone();
-        ui.selectable_value(&mut sel, None, "No mix selected");
-        for m in cfg.mixes.iter().filter(|m| !m.pending) { ui.selectable_value(&mut sel, Some(m.id.clone()), &m.name); }
-        if sel != mon.mix { mon.mix = sel; pend.live = true; if let Some(h) = engine { let _ = h.set_monitor_mix(mon.mix.as_deref()); } }
-    });
-    caption(ui, "Listening to");
-}
-
 fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     let c = p(ui);
     let dark = ui.visuals().dark_mode;
@@ -243,7 +214,6 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Mixer").size(28.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| listening(app, ui, pend));
             });
             if let Some(e) = app.error.clone() {
                 ui.horizontal(|ui| {

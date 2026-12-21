@@ -107,16 +107,16 @@ impl Engine {
         cfg.validate()?;
         let op = open_devices(cfg)?;
 
-        let build_chain = |fx: &[FxCfg], rate: u32, what: &str| -> anyhow::Result<Vec<Box<dyn Effect>>> {
-            fx.iter().map(|f| build_effect(f, rate as f32)).collect::<Result<_, _>>().map_err(|e| anyhow::anyhow!("{what}: {e}"))
+        let build_chain = |fx: &[FxCfg], on: &[bool], rate: u32, what: &str| -> anyhow::Result<Vec<Box<dyn Effect>>> {
+            fx.iter().enumerate().map(|(i, f)| { let mut e = build_effect(f, rate as f32)?; e.set_enabled(on.get(i).copied().unwrap_or(true)); Ok(e) }).collect::<anyhow::Result<Vec<_>>>().map_err(|e| anyhow::anyhow!("{what}: {e}"))
         };
         let mut channels = vec![];
         for (i, c) in cfg.channels.iter().enumerate() {
-            channels.push(Strip { id: c.id.clone(), rate: op.ins[i].1, volume: AF::new(c.volume), muted: c.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&c.fx, op.ins[i].1, &format!("channel '{}'", c.id))?) });
+            channels.push(Strip { id: c.id.clone(), rate: op.ins[i].1, volume: AF::new(c.volume), muted: c.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&c.fx, &c.fx_on, op.ins[i].1, &format!("channel '{}'", c.id))?) });
         }
         let mut mixes = vec![];
         for (i, m) in cfg.mixes.iter().enumerate() {
-            mixes.push(Strip { id: m.id.clone(), rate: op.outs[i].1, volume: AF::new(m.volume), muted: m.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&m.fx, op.outs[i].1, &format!("mix '{}'", m.id))?) });
+            mixes.push(Strip { id: m.id.clone(), rate: op.outs[i].1, volume: AF::new(m.volume), muted: m.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&m.fx, &m.fx_on, op.outs[i].1, &format!("mix '{}'", m.id))?) });
         }
         // Feedback guard: a loopback channel capturing device D must never feed a mix that plays on D.
         let routes: Vec<Route> = cfg.routes.iter().map(|r| {
@@ -206,9 +206,15 @@ impl EngineHandle {
     }
     pub fn fx_replace(&self, k: StripKind, id: &str, index: usize, cfg: &FxCfg) -> anyhow::Result<()> {
         let s = self.strip(k, id)?;
-        let fx = build_effect(cfg, s.rate as f32)?;
-        let old = { let mut c = s.chain.lock().unwrap(); if index < c.len() { Some(std::mem::replace(&mut c[index], fx)) } else { None } };
+        let mut fx = build_effect(cfg, s.rate as f32)?;
+        let old = { let mut c = s.chain.lock().unwrap(); if index < c.len() { fx.set_enabled(c[index].enabled()); Some(std::mem::replace(&mut c[index], fx)) } else { None } };
         drop(old);
+        Ok(())
+    }
+    /// Switch one effect on or off (bypass) while audio runs.
+    pub fn fx_set_enabled(&self, k: StripKind, id: &str, index: usize, on: bool) -> anyhow::Result<()> {
+        let s = self.strip(k, id)?;
+        if let Some(e) = s.chain.lock().unwrap().get_mut(index) { e.set_enabled(on); }
         Ok(())
     }
     /// Serialized state of each effect in the chain (`Some` for plugins that have state).

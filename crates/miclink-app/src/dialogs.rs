@@ -98,9 +98,6 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                         close = true;
                     }
                 }
-                let outs: Vec<&String> = app.out_names.iter().filter(|n| !is_virtual(n) && matches(&q, n)).collect();
-                if !outs.is_empty() { section(ui, "Playback devices (capture what plays on them)"); }
-                for n in outs { if menu_row(ui, None, Glyph::Monitor, n, None).clicked() { pend.new_loopback_channel = Some(n.clone()); close = true; } }
             });
             section(ui, "New");
             if menu_row(ui, None, Glyph::Plus, "Add empty channel", None).clicked() { pend.add_channel = Some(("New channel".into(), vec![], true)); close = true; }
@@ -136,10 +133,34 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 pend.router_dirty = true; pend.live = true; close = true;
             }
         }),
+        Popup::AddEffect(pos) => popup_area(ctx, "popup_effect", pos, 380.0, true, |ui| {
+            search_box(ui, &mut app.app_query);
+            let q = app.app_query.clone();
+            let dark = ctx.theme() == egui::Theme::Dark;
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                let built: [(&str, &str, FxCfg); 4] = [
+                    ("eq", "Equalizer", FxCfg::Eq { bands: vec![BandCfg { kind: BandKind::HighPass, freq: 80.0, gain_db: 0.0, q: 0.707 }, BandCfg { kind: BandKind::Peak, freq: 3000.0, gain_db: 3.0, q: 1.0 }] }),
+                    ("gate", "Noise gate", FxCfg::Gate { threshold_db: -50.0, release_ms: 150.0 }),
+                    ("comp", "Compressor", FxCfg::Compressor { threshold_db: -18.0, ratio: 3.0, attack_ms: 10.0, release_ms: 120.0, makeup_db: 3.0 }),
+                    ("gain", "Gain", FxCfg::Gain { db: 0.0 }),
+                ];
+                let shown: Vec<_> = built.into_iter().filter(|(_, n, _)| matches(&q, n)).collect();
+                if !shown.is_empty() { section(ui, "Built-in"); }
+                for (k, n, cfg) in shown {
+                    if fx_row(ui, fx_color(k, dark), n, fx_hint(k)).clicked() { pend.add_effect = Some(cfg); close = true; }
+                }
+                let plugins: Vec<_> = app.plugins.iter().filter(|pl| matches(&q, &pl.name)).collect();
+                if !plugins.is_empty() { section(ui, "VST3 plugins"); }
+                for pl in plugins {
+                    if fx_row(ui, fx_color("vst", dark), &pl.name, "").clicked() { pend.add_effect = Some(FxCfg::Vst3 { path: pl.path.to_string_lossy().into_owned(), state: None }); close = true; }
+                }
+                if app.plugins.is_empty() { caption(ui, "No VST3 plugins found in Common Files/VST3"); }
+            });
+        }),
     };
     let clicked_away = ctx.input(|i| i.pointer.primary_clicked()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !rect.contains(p));
     if close || clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        for id in ["popup_channel", "popup_output", "popup_app"] { reset_appear(ctx, egui::Id::new(("popup_in", id))); }
+        for id in ["popup_channel", "popup_output", "popup_app", "popup_effect"] { reset_appear(ctx, egui::Id::new(("popup_in", id))); }
         app.popup = None;
     }
 }
@@ -196,12 +217,11 @@ fn in_combo(ui: &mut egui::Ui, id: &str, kind: &mut SourceKind, dev: &mut Option
     let (bk, bd) = (*kind, dev.clone());
     let label = match (&*kind, &*dev) { (SourceKind::Capture, None) => "Default microphone".to_string(), (SourceKind::Capture, Some(d)) => d.clone(), (SourceKind::Loopback, None) => "Default playback".into(), (SourceKind::Loopback, Some(d)) => format!("Playback: {d}") };
     egui::ComboBox::from_id_salt(id).width(380.0).selected_text(RichText::new(label).size(13.0)).show_ui(ui, |ui| {
-        caption(ui, "Inputs");
+        // an input is a source that feeds the mixer: only capture devices belong here (playback devices are outputs)
+        caption(ui, "Input devices");
         if ui.selectable_label(*kind == SourceKind::Capture && dev.is_none(), "Default microphone").clicked() { *kind = SourceKind::Capture; *dev = None; }
         for n in ins.iter().filter(|n| !is_virtual(n)) { if ui.selectable_label(*kind == SourceKind::Capture && dev.as_deref() == Some(n), n).clicked() { *kind = SourceKind::Capture; *dev = Some(n.clone()); } }
-        ui.separator();
-        caption(ui, "Playback devices (what plays on them)");
-        for n in outs.iter().filter(|n| !is_virtual(n)) { if ui.selectable_label(*kind == SourceKind::Loopback && dev.as_deref() == Some(n), n).clicked() { *kind = SourceKind::Loopback; *dev = Some(n.clone()); } }
+        let _ = outs;
     });
     *kind != bk || *dev != bd
 }
@@ -276,94 +296,118 @@ fn eq_plot(ui: &mut egui::Ui, bands: &[BandCfg], col: Color32) {
     for (f, l) in [(100.0, "100"), (1000.0, "1k"), (10000.0, "10k")] { ui.painter().text(Pos2::new(fx(f) + 3.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, l, egui::FontId::proportional(10.0), c.muted); }
 }
 
-/// Effects list (live: no engine restart). Each effect is a card with its own hue.
-fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, engine: Option<&EngineHandle>, t: Target, id: &str, plugins: &[miclink_core::vst3::PluginEntry], dark: bool, pend: &mut Pending, err: &mut Option<String>) {
+/// One-line description shown next to each effect in the add menu.
+fn fx_hint(k: &str) -> &'static str {
+    match k { "eq" => "Shape the tone", "gate" => "Cut background noise", "comp" => "Even out loudness", "gain" => "Volume trim", _ => "" }
+}
+
+/// Menu row for an effect: its colour dot, name and a short hint.
+fn fx_row(ui: &mut egui::Ui, col: Color32, label: &str, detail: &str) -> egui::Response {
+    let c = p(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
+    ui.painter().rect_filled(rect, 10.0, c.tile_hover.gamma_multiply(hv));
+    ui.painter().circle_filled(rect.left_center() + Vec2::new(22.0, 0.0), 5.0, col);
+    ui.painter().text(rect.left_center() + Vec2::new(44.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), c.text);
+    if !detail.is_empty() { ui.painter().text(rect.right_center() - Vec2::new(12.0, 0.0), Align2::RIGHT_CENTER, detail, egui::FontId::proportional(12.0), c.muted); }
+    resp
+}
+
+/// Effects of one strip, laid out like the apps list: one card per effect with an on/off switch,
+/// click a card to open its controls, and a "+ Add effect" button that opens a menu.
+/// Returns where the add menu should open, if the button was pressed.
+fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine: Option<&EngineHandle>, t: Target, id: &str,
+          expanded: &mut std::collections::HashSet<(String, usize)>, dark: bool, pend: &mut Pending, err: &mut Option<String>) -> Option<Pos2> {
     let c = p(ui);
     let kind = kind_of(t);
+    fx_on.resize(fx.len(), true);
     let mut remove = None;
-    if fx.is_empty() { caption(ui, "No effects yet. Add one below."); }
-    for (i, e) in fx.iter_mut().enumerate() {
-        let (k, name) = fx_kind(e);
+    if fx.is_empty() { caption(ui, "No effects yet. Add one to shape this sound."); }
+    for i in 0..fx.len() {
+        let (k, name) = fx_kind(&fx[i]);
         let col = fx_color(k, dark);
-        let appear_t = appear(ui.ctx(), egui::Id::new(("fxcard", id, i, k)), 0.22);
+        let key = (id.to_string(), i);
+        let open = expanded.contains(&key);
+        let in_t = appear(ui.ctx(), egui::Id::new(("fxcard", id, i, k)), 0.22);
         let mut ch = false;
         ui.scope(|ui| {
-            ui.set_opacity(appear_t);
-            let r = card_frame(&c).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 5.0, col);
-                    ui.label(RichText::new(name).strong().size(14.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if glyph_button(ui, Glyph::Trash, None, "Remove effect").clicked() { remove = Some(i); }
-                        if matches!(e, FxCfg::Vst3 { .. }) && ui.button("Open editor").clicked() { pend.plugin_editor = Some((t, i)); }
-                    });
-                });
-                ui.add_space(4.0);
-                match e {
-                    FxCfg::Gain { db } => { ch |= param_slider(ui, "Gain", db, -60.0, 24.0, "dB", col, false); }
-                    FxCfg::Gate { threshold_db, release_ms } => {
-                        ch |= param_slider(ui, "Threshold", threshold_db, -90.0, 0.0, "dB", col, false);
-                        ch |= param_slider(ui, "Release", release_ms, 10.0, 1000.0, "ms", col, true);
-                    }
-                    FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
-                        ch |= param_slider(ui, "Threshold", threshold_db, -60.0, 0.0, "dB", col, false);
-                        ch |= param_slider(ui, "Ratio", ratio, 1.0, 20.0, ":1", col, false);
-                        ch |= param_slider(ui, "Attack", attack_ms, 0.1, 200.0, "ms", col, true);
-                        ch |= param_slider(ui, "Release", release_ms, 10.0, 1000.0, "ms", col, true);
-                        ch |= param_slider(ui, "Makeup gain", makeup_db, 0.0, 24.0, "dB", col, false);
-                    }
-                    FxCfg::Eq { bands } => {
-                        eq_plot(ui, bands, col);
-                        let mut rm_band = None;
-                        for (bi, b) in bands.iter_mut().enumerate() {
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                caption(ui, format!("Band {}", bi + 1));
-                                egui::ComboBox::from_id_salt(("band", id, i, bi)).selected_text(format!("{:?}", b.kind)).width(110.0).show_ui(ui, |ui| {
-                                    for k in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf, BandKind::HighPass, BandKind::LowPass] { ch |= ui.selectable_value(&mut b.kind, k, format!("{k:?}")).changed(); }
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if glyph_button(ui, Glyph::Close, None, "Remove band").clicked() { rm_band = Some(bi); } });
-                            });
-                            ch |= param_slider(ui, "Frequency", &mut b.freq, 20.0, 20000.0, "Hz", col, true);
-                            if matches!(b.kind, BandKind::Peak | BandKind::LowShelf | BandKind::HighShelf) { ch |= param_slider(ui, "Gain", &mut b.gain_db, -18.0, 18.0, "dB", col, false); }
-                            ch |= param_slider(ui, "Q", &mut b.q, 0.2, 10.0, "", col, false);
+            ui.set_opacity(in_t);
+            card_frame(&c).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // header: dot, name, then switch / chevron / trash on the right (same slots on every card)
+                let (hr, hresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+                let hresp = hresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if hresp.clicked() { if open { expanded.remove(&key); } else { expanded.insert(key.clone()); } }
+                let dim = if fx_on[i] { 1.0 } else { 0.45 };
+                ui.painter().circle_filled(hr.left_center() + Vec2::new(8.0, 0.0), 5.0, col.gamma_multiply(dim));
+                ui.painter().text(hr.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, &name, egui::FontId::proportional(14.5), c.text.gamma_multiply(dim));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hr).layout(Layout::right_to_left(Align::Center)));
+                if glyph_button(&mut child, Glyph::Trash, None, "Remove effect").clicked() { remove = Some(i); }
+                if matches!(fx[i], FxCfg::Vst3 { .. }) && child.button("Editor").clicked() { pend.plugin_editor = Some((t, i)); }
+                let mut on = fx_on[i];
+                if crate::theme::switch(&mut child, &mut on, col) {
+                    fx_on[i] = on;
+                    if let Some(h) = engine { let _ = h.fx_set_enabled(kind, id, i, on); }
+                    pend.live = true;
+                }
+                glyph_at(&child, hr.right_center() - Vec2::new(116.0, 0.0), if open { Glyph::ChevronUp } else { Glyph::Chevron }, c.muted);
+                if open {
+                    ui.add_space(6.0);
+                    ui.scope(|ui| {
+                        ui.set_opacity(dim.max(0.6));
+                        match &mut fx[i] {
+                            FxCfg::Gain { db } => { ch |= param_slider(ui, "Gain", db, -60.0, 24.0, "dB", col, false); }
+                            FxCfg::Gate { threshold_db, release_ms } => {
+                                ch |= param_slider(ui, "Threshold", threshold_db, -90.0, 0.0, "dB", col, false);
+                                ch |= param_slider(ui, "Release", release_ms, 10.0, 1000.0, "ms", col, true);
+                            }
+                            FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
+                                ch |= param_slider(ui, "Threshold", threshold_db, -60.0, 0.0, "dB", col, false);
+                                ch |= param_slider(ui, "Ratio", ratio, 1.0, 20.0, ":1", col, false);
+                                ch |= param_slider(ui, "Attack", attack_ms, 0.1, 200.0, "ms", col, true);
+                                ch |= param_slider(ui, "Release", release_ms, 10.0, 1000.0, "ms", col, true);
+                                ch |= param_slider(ui, "Makeup gain", makeup_db, 0.0, 24.0, "dB", col, false);
+                            }
+                            FxCfg::Eq { bands } => {
+                                eq_plot(ui, bands, col);
+                                let mut rm_band = None;
+                                for (bi, b) in bands.iter_mut().enumerate() {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        caption(ui, format!("Band {}", bi + 1));
+                                        egui::ComboBox::from_id_salt(("band", id, i, bi)).selected_text(format!("{:?}", b.kind)).width(110.0).show_ui(ui, |ui| {
+                                            for kd in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf, BandKind::HighPass, BandKind::LowPass] { ch |= ui.selectable_value(&mut b.kind, kd, format!("{kd:?}")).changed(); }
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| { if glyph_button(ui, Glyph::Close, None, "Remove band").clicked() { rm_band = Some(bi); } });
+                                    });
+                                    ch |= param_slider(ui, "Frequency", &mut b.freq, 20.0, 20000.0, "Hz", col, true);
+                                    if matches!(b.kind, BandKind::Peak | BandKind::LowShelf | BandKind::HighShelf) { ch |= param_slider(ui, "Gain", &mut b.gain_db, -18.0, 18.0, "dB", col, false); }
+                                    ch |= param_slider(ui, "Q", &mut b.q, 0.2, 10.0, "", col, false);
+                                }
+                                if let Some(bi) = rm_band { bands.remove(bi); ch = true; }
+                                if ui.button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
+                            }
+                            FxCfg::Vst3 { .. } => { caption(ui, "Use Editor for this plugin's own controls."); }
                         }
-                        if let Some(bi) = rm_band { bands.remove(bi); ch = true; }
-                        if ui.button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
-                    }
-                    FxCfg::Vst3 { .. } => { caption(ui, "Plugin controls are in its own window."); }
+                    });
                 }
             });
-            let _ = r;
         });
-        if ch { if let Some(h) = engine { if let Err(x) = h.fx_replace(kind, id, i, e) { *err = Some(x.to_string()); } } pend.live = true; }
-        ui.add_space(4.0);
+        if ch { if let Some(h) = engine { if let Err(x) = h.fx_replace(kind, id, i, &fx[i]) { *err = Some(x.to_string()); } } pend.live = true; }
+        ui.add_space(2.0);
     }
     if let Some(i) = remove {
         fx.remove(i);
+        if i < fx_on.len() { fx_on.remove(i); }
+        expanded.retain(|(sid, _)| sid != id);
         if let Some(h) = engine { let _ = h.fx_remove(kind, id, i); }
         pend.live = true;
     }
-    section(ui, "Add effect");
-    let mut add: Option<FxCfg> = None;
-    ui.horizontal_wrapped(|ui| {
-        if chip(ui, "Equalizer", fx_color("eq", dark)).clicked() { add = Some(FxCfg::Eq { bands: vec![BandCfg { kind: BandKind::HighPass, freq: 80.0, gain_db: 0.0, q: 0.707 }, BandCfg { kind: BandKind::Peak, freq: 3000.0, gain_db: 3.0, q: 1.0 }] }); }
-        if chip(ui, "Noise gate", fx_color("gate", dark)).clicked() { add = Some(FxCfg::Gate { threshold_db: -50.0, release_ms: 150.0 }); }
-        if chip(ui, "Compressor", fx_color("comp", dark)).clicked() { add = Some(FxCfg::Compressor { threshold_db: -18.0, ratio: 3.0, attack_ms: 10.0, release_ms: 120.0, makeup_db: 3.0 }); }
-        if chip(ui, "Gain", fx_color("gain", dark)).clicked() { add = Some(FxCfg::Gain { db: 0.0 }); }
-        let vst = chip(ui, "VST3 plugin", fx_color("vst", dark));
-        egui::Popup::menu(&vst).show(|ui| {
-            ui.set_min_width(260.0);
-            if plugins.is_empty() { ui.label("No .vst3 plugins found in Common Files/VST3"); }
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for pl in plugins { if ui.button(&pl.name).clicked() { add = Some(FxCfg::Vst3 { path: pl.path.to_string_lossy().into_owned(), state: None }); ui.close(); } }
-            });
-        });
-    });
-    if let Some(a) = add {
-        match engine.map(|h| h.fx_add(kind, id, &a)) { Some(Err(x)) => *err = Some(x.to_string()), _ => { fx.push(a); pend.live = true; } }
-    }
+    ui.add_space(6.0);
+    let b = ui.add_sized([ui.available_width(), 40.0], egui::Button::new("      Add effect"));
+    glyph_at(ui, b.rect.center() - Vec2::new(40.0, 0.0), Glyph::Plus, c.accent);
+    if b.clicked() { Some(b.rect.left_top() + Vec2::new(0.0, -6.0)) } else { None }
 }
 
 fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
@@ -393,9 +437,10 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let mut close = scrim.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none();
     let mut remove = false;
     let mut add_app_at: Option<Pos2> = None;
+    let mut add_fx_at: Option<Pos2> = None;
     let mut err: Option<String> = None;
     let mut route_dirty = false;
-    let App { cfg, engine, plugins, in_names, out_names, edit_tab, .. } = &mut *app;
+    let App { cfg, engine, in_names, out_names, edit_tab, fx_expanded, .. } = &mut *app;
     let is_category = matches!(t, Target::Channel(i) if cfg.channels[i].cable.is_some() || cfg.channels[i].pending);
     let first_tab = match t { Target::Channel(_) if is_category => "Apps", Target::Channel(_) => "Source", Target::Mix(_) => "Device" };
     let (hue, glyph, kind_text) = match t {
@@ -447,10 +492,10 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 let y = ui.cursor().top();
                 ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, c.tile_border));
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("editor_scroll", *edit_tab)).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
                     if *edit_tab == 1 {
-                        let (id, fx) = match t { Target::Channel(i) => (cfg.channels[i].id.clone(), &mut cfg.channels[i].fx), Target::Mix(i) => (cfg.mixes[i].id.clone(), &mut cfg.mixes[i].fx) };
-                        fx_tab(ui, fx, engine.as_ref(), t, &id, plugins, dark, pend, &mut err);
+                        let (id, fx, fx_on) = match t { Target::Channel(i) => { let c0 = &mut cfg.channels[i]; (c0.id.clone(), &mut c0.fx, &mut c0.fx_on) } Target::Mix(i) => { let m0 = &mut cfg.mixes[i]; (m0.id.clone(), &mut m0.fx, &mut m0.fx_on) } };
+                        add_fx_at = fx_tab(ui, fx, fx_on, engine.as_ref(), t, &id, fx_expanded, dark, pend, &mut err);
                         return;
                     }
                     match t {
@@ -521,6 +566,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     if err.is_some() { app.error = err; }
     if route_dirty { pend.router_dirty = true; }
     if let Some(pos) = add_app_at { pend.popup = Some(Popup::AddApp(pos)); }
+    if let Some(pos) = add_fx_at { pend.popup = Some(Popup::AddEffect(pos)); }
     if remove { pend.remove = Some(t); reset_appear(ctx, anim_id); }
     else if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
 }
