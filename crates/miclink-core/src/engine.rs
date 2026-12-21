@@ -4,10 +4,12 @@
 //! Each device runs on its own WASAPI clock. A channel's callback pushes processed stereo audio into one
 //! lock-free ring per route; the mix callback pulls through a `DriftReader` (adaptive resampler).
 //! Faders/mutes are atomics. FX chains live behind a `Mutex` that the audio thread only ever `try_lock`s, so
-//! effects can be added/removed/replaced while audio runs (a contended block just passes dry).
-use crate::config::{Config, FxCfg, SourceKind};
+//! effects can be added/removed/replaced while audio runs. Whoever else takes it holds it only for an instant
+//! (plugins are loaded and their state is saved outside it), because a contended block passes dry.
+use crate::config::{ChannelCfg, Config, FxCfg, MixCfg, SourceKind};
 use crate::devices;
-use crate::dsp::{build_effect, Effect};
+use crate::dsp::{build_effect, flush_denormals, placeholder, Effect};
+use crate::plugin::{lock, Handle};
 use crate::resample::DriftReader;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
@@ -60,10 +62,11 @@ pub struct Engine;
 pub struct EngineHandle {
     /// Strips whose device could not be opened (e.g. a virtual cable still re-attaching); the rest keeps running.
     pub failures: Vec<String>,
+    /// Effects that could not be loaded (their slot passes audio through).
+    pub fx_failures: Vec<String>,
     shared: Arc<Shared>,
     mix_ids: Vec<String>,
-    stop: Option<mpsc::Sender<()>>,
-    join: Option<std::thread::JoinHandle<()>>,
+    running: Mutex<Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>>,
 }
 
 struct Opened {
@@ -72,9 +75,10 @@ struct Opened {
     mon: Option<(cpal::Device, u32, u16)>,
 }
 
-fn open_devices(cfg: &Config) -> anyhow::Result<Opened> {
+/// Open what can be opened; strips whose device fails are taken out of `cfg` and reported, the rest keeps working.
+fn open_devices(cfg: &mut Config, failures: &mut Vec<String>) -> anyhow::Result<Opened> {
     let mut ins = vec![];
-    for c in &cfg.channels {
+    let mut open_in = |c: &ChannelCfg| -> anyhow::Result<()> {
         let (dev, sc) = match c.kind {
             SourceKind::Capture => { let d = devices::find(c.device.as_deref(), false)?; let s = d.default_input_config()?; (d, s) }
             SourceKind::Loopback => { let d = devices::find(c.device.as_deref(), true)?; let s = d.default_output_config()?; (d, s) }
@@ -82,15 +86,21 @@ fn open_devices(cfg: &Config) -> anyhow::Result<Opened> {
         anyhow::ensure!(sc.sample_format() == cpal::SampleFormat::F32, "channel '{}': device format {:?} not supported yet (need f32)", c.id, sc.sample_format());
         let id = devices::id_of(&dev);
         ins.push((dev, sc.sample_rate(), sc.channels(), id));
-    }
+        Ok(())
+    };
+    cfg.channels.retain(|c| match open_in(c) { Ok(()) => true, Err(e) => { failures.push(format!("{}: {e:#}", c.name)); false } });
     let mut outs = vec![];
-    for m in &cfg.mixes {
+    let mut open_out = |m: &MixCfg| -> anyhow::Result<()> {
         let d = devices::find(m.device.as_deref(), true)?;
         let sc = d.default_output_config()?;
         anyhow::ensure!(sc.sample_format() == cpal::SampleFormat::F32, "mix '{}': device format {:?} not supported yet (need f32)", m.id, sc.sample_format());
         let id = devices::id_of(&d);
         outs.push((d, sc.sample_rate(), sc.channels(), id));
-    }
+        Ok(())
+    };
+    cfg.mixes.retain(|m| match open_out(m) { Ok(()) => true, Err(e) => { failures.push(format!("{}: {e:#}", m.name)); false } });
+    let (chans, mixes) = (&cfg.channels, &cfg.mixes);
+    cfg.routes.retain(|r| chans.iter().any(|c| c.id == r.channel) && mixes.iter().any(|m| m.id == r.mix));
     let mon = match &cfg.monitor {
         Some(m) => {
             let d = devices::find(m.device.as_deref(), true)?;
@@ -105,30 +115,39 @@ fn open_devices(cfg: &Config) -> anyhow::Result<Opened> {
 
 impl Engine {
     /// Open all devices and start streaming. Returns once every stream is running (or failed).
-    /// Plugins are created on the calling thread (so their editors can live on the UI thread).
-    pub fn start(cfg: &Config) -> anyhow::Result<EngineHandle> {
-        cfg.validate()?;
-        let op = open_devices(cfg)?;
+    pub fn start(cfg: &Config) -> anyhow::Result<EngineHandle> { Self::start_after(cfg, || {}) }
 
-        let build_chain = |fx: &[FxCfg], on: &[bool], rate: u32, what: &str| -> anyhow::Result<Vec<Box<dyn Effect>>> {
-            fx.iter().enumerate().map(|(i, f)| { let mut e = build_effect(f, rate as f32)?; e.set_enabled(on.get(i).copied().unwrap_or(true)); Ok(e) }).collect::<anyhow::Result<Vec<_>>>().map_err(|e| anyhow::anyhow!("{what}: {e}"))
+    /// Like `start`, but calls `before_streams` once everything slow (devices, plugins) is ready: stop the previous
+    /// engine there and the sound is interrupted only for a moment.
+    pub fn start_after(cfg: &Config, before_streams: impl FnOnce()) -> anyhow::Result<EngineHandle> {
+        cfg.validate()?;
+        let (mut cfg, mut failures, mut fx_failures) = (cfg.clone(), vec![], vec![]);
+        let op = open_devices(&mut cfg, &mut failures)?;
+
+        // an effect that cannot be built is left out (audio passes through its slot), it must not silence everything
+        let mut build_chain = |fx: &[FxCfg], on: &[bool], rate: u32| -> Vec<Box<dyn Effect>> {
+            fx.iter().enumerate().map(|(i, f)| {
+                let mut e = build_effect(f, rate as f32).unwrap_or_else(|e| { fx_failures.push(format!("{e:#}")); placeholder(None) });
+                e.set_enabled(on.get(i).copied().unwrap_or(true));
+                e
+            }).collect()
         };
         let mut channels = vec![];
         for (i, c) in cfg.channels.iter().enumerate() {
-            channels.push(Strip { id: c.id.clone(), rate: op.ins[i].1, volume: AF::new(c.volume), muted: c.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&c.fx, &c.fx_on, op.ins[i].1, &format!("channel '{}'", c.id))?) });
+            channels.push(Strip { id: c.id.clone(), rate: op.ins[i].1, volume: AF::new(c.volume), muted: c.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&c.fx, &c.fx_on, op.ins[i].1)) });
         }
         let mut mixes = vec![];
         for (i, m) in cfg.mixes.iter().enumerate() {
-            mixes.push(Strip { id: m.id.clone(), rate: op.outs[i].1, volume: AF::new(m.volume), muted: m.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&m.fx, &m.fx_on, op.outs[i].1, &format!("mix '{}'", m.id))?) });
+            mixes.push(Strip { id: m.id.clone(), rate: op.outs[i].1, volume: AF::new(m.volume), muted: m.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&m.fx, &m.fx_on, op.outs[i].1)) });
         }
         // Feedback guard: a loopback channel capturing device D must never feed a mix that plays on D.
-        let routes: Vec<Route> = cfg.routes.iter().map(|r| -> anyhow::Result<Route> {
+        let routes: Vec<Route> = cfg.routes.iter().map(|r| {
             let ci = cfg.channels.iter().position(|c| c.id == r.channel).unwrap();
             let mi = cfg.mixes.iter().position(|m| m.id == r.mix).unwrap();
             let blocked = cfg.channels[ci].kind == SourceKind::Loopback && op.ins[ci].3 == op.outs[mi].3;
-            let chain = build_chain(&r.fx, &r.fx_on, op.outs[mi].1, &format!("crosspoint {} -> {}", r.channel, r.mix))?;
-            Ok(Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: (r.muted || r.enabled.unwrap_or(r.gain > 0.0) == false).into(), blocked, rate: op.outs[mi].1, chain: Mutex::new(chain) })
-        }).collect::<anyhow::Result<Vec<_>>>()?;
+            let chain = build_chain(&r.fx, &r.fx_on, op.outs[mi].1);
+            Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: (r.muted || r.enabled.unwrap_or(r.gain > 0.0) == false).into(), blocked, rate: op.outs[mi].1, chain: Mutex::new(chain) }
+        }).collect();
         let mon_idx = cfg.monitor.as_ref().and_then(|m| m.mix.as_ref()).and_then(|id| cfg.mixes.iter().position(|x| &x.id == id)).unwrap_or(NO_MIX);
         let monitor = Monitor {
             mix: AtomicUsize::new(mon_idx),
@@ -141,7 +160,7 @@ impl Engine {
 
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<String>, String>>();
-        let cfg = cfg.clone();
+        before_streams();
         let sh = shared.clone();
         // cpal streams live and die on this thread.
         let join = std::thread::Builder::new().name("miclink-engine".into()).spawn(move || {
@@ -155,7 +174,7 @@ impl Engine {
             }
         })?;
         match ready_rx.recv()? {
-            Ok(failures) => Ok(EngineHandle { failures, shared, mix_ids, stop: Some(stop_tx), join: Some(join) }),
+            Ok(more) => { failures.extend(more); Ok(EngineHandle { failures, fx_failures, shared, mix_ids, running: Mutex::new(Some((stop_tx, join))) }) }
             Err(e) => { let _ = join.join(); anyhow::bail!(e) }
         }
     }
@@ -168,7 +187,6 @@ impl EngineHandle {
     fn mx(&self, id: &str) -> anyhow::Result<&Strip> {
         self.shared.mixes.iter().find(|s| s.id == id).ok_or_else(|| anyhow::anyhow!("unknown mix '{id}'"))
     }
-    fn strip(&self, k: StripKind, id: &str) -> anyhow::Result<&Strip> { match k { StripKind::Channel => self.ch(id), StripKind::Mix => self.mx(id), StripKind::Route => anyhow::bail!("a crosspoint is not a strip") } }
     /// The FX chain (and its sample rate) of a channel, a mix or a single crosspoint.
     fn chain_ref(&self, k: StripKind, id: &str) -> anyhow::Result<(&Mutex<Vec<Box<dyn Effect>>>, u32)> {
         match k {
@@ -207,34 +225,62 @@ impl EngineHandle {
     pub fn fx_add(&self, k: StripKind, id: &str, cfg: &FxCfg) -> anyhow::Result<()> {
         let s = self.chain_ref(k, id)?;
         let fx = build_effect(cfg, s.1 as f32)?; // heavy work (plugin load) outside the lock
-        s.0.lock().unwrap().push(fx);
+        lock(s.0).push(fx);
         Ok(())
+    }
+    /// Reserve the next slot for a plugin that is still loading; `fx_fulfil` puts it in place.
+    pub fn fx_reserve(&self, k: StripKind, id: &str, token: u64) -> anyhow::Result<u32> {
+        let s = self.chain_ref(k, id)?;
+        lock(s.0).push(placeholder(Some(token)));
+        Ok(s.1)
+    }
+    /// Swap a finished effect in for its stand-in. `false` if that slot no longer exists.
+    pub fn fx_fulfil(&self, token: u64, mut fx: Box<dyn Effect>, on: bool) -> bool {
+        fx.set_enabled(on);
+        for c in self.chains() {
+            let mut c = lock(c);
+            if let Some(slot) = c.iter_mut().find(|e| e.token() == Some(token)) { let old = std::mem::replace(slot, fx); drop(c); drop(old); return true; }
+        }
+        false
+    }
+    fn chains(&self) -> impl Iterator<Item = &Mutex<Vec<Box<dyn Effect>>>> {
+        self.shared.channels.iter().chain(&self.shared.mixes).map(|s| &s.chain).chain(self.shared.routes.iter().map(|r| &r.chain))
     }
     pub fn fx_remove(&self, k: StripKind, id: &str, index: usize) -> anyhow::Result<()> {
         let s = self.chain_ref(k, id)?;
-        let old = { let mut c = s.0.lock().unwrap(); (index < c.len()).then(|| c.remove(index)) };
-        drop(old); // teardown off the audio thread
+        let old = { let mut c = lock(s.0); (index < c.len()).then(|| c.remove(index)) };
+        std::thread::spawn(move || drop(old)); // unloading a plugin can be slow: neither here nor on the audio thread
         Ok(())
     }
     pub fn fx_replace(&self, k: StripKind, id: &str, index: usize, cfg: &FxCfg) -> anyhow::Result<()> {
         let s = self.chain_ref(k, id)?;
+        if lock(s.0).get_mut(index).is_some_and(|e| e.update(cfg)) { return Ok(()); }
         let mut fx = build_effect(cfg, s.1 as f32)?;
-        let old = { let mut c = s.0.lock().unwrap(); if index < c.len() { fx.set_enabled(c[index].enabled()); Some(std::mem::replace(&mut c[index], fx)) } else { None } };
+        let old = { let mut c = lock(s.0); if index < c.len() { fx.set_enabled(c[index].enabled()); Some(std::mem::replace(&mut c[index], fx)) } else { None } };
         drop(old);
         Ok(())
     }
     /// Switch one effect on or off (bypass) while audio runs.
     pub fn fx_set_enabled(&self, k: StripKind, id: &str, index: usize, on: bool) -> anyhow::Result<()> {
         let s = self.chain_ref(k, id)?;
-        if let Some(e) = s.0.lock().unwrap().get_mut(index) { e.set_enabled(on); }
+        if let Some(e) = lock(s.0).get_mut(index) { e.set_enabled(on); }
         Ok(())
     }
-    /// Serialized state of each effect in the chain (`Some` for plugins that have state).
-    pub fn fx_states(&self, k: StripKind, id: &str) -> Vec<Option<Vec<u8>>> {
-        match self.chain_ref(k, id) { Ok(s) => s.0.lock().unwrap().iter_mut().map(|e| e.save_state()).collect(), Err(_) => vec![] }
-    }
-    pub fn fx_plugin(&self, k: StripKind, id: &str, index: usize) -> Option<Arc<Mutex<vst3_host::Plugin>>> {
-        self.chain_ref(k, id).ok()?.0.lock().ok()?.get(index)?.vst3_plugin()
+    /// The live plugin in a slot. `path` guards against slots that moved while a new engine is on its way.
+    pub fn fx_plugin(&self, k: StripKind, id: &str, index: usize, path: &str) -> Option<Handle> { lock(self.chain_ref(k, id).ok()?.0).get(index)?.plugin().filter(|p| p.path == path) }
+    /// Sample rate a strip's effects run at.
+    pub fn fx_rate(&self, k: StripKind, id: &str) -> Option<u32> { self.chain_ref(k, id).ok().map(|c| c.1) }
+
+    /// Apply every setting that needs no rebuild: faders, mutes and effect switches.
+    pub fn sync_live(&self, cfg: &Config) {
+        let on = |chain: &Mutex<Vec<Box<dyn Effect>>>, flags: &[bool]| for (i, e) in lock(chain).iter_mut().enumerate() { e.set_enabled(flags.get(i).copied().unwrap_or(true)); };
+        for c in &cfg.channels { if let Ok(s) = self.ch(&c.id) { s.volume.set(c.volume.max(0.0)); s.muted.store(c.muted, Relaxed); on(&s.chain, &c.fx_on); } }
+        for m in &cfg.mixes { if let Ok(s) = self.mx(&m.id) { s.volume.set(m.volume.max(0.0)); s.muted.store(m.muted, Relaxed); on(&s.chain, &m.fx_on); } }
+        for r in &cfg.routes { if let Ok(s) = self.rt(&r.channel, &r.mix) {
+            if !s.blocked { s.gain.set(r.gain.max(0.0)); }
+            s.muted.store(r.muted || !r.enabled.unwrap_or(r.gain > 0.0), Relaxed);
+            on(&s.chain, &r.fx_on);
+        } }
     }
 
     /// Peak since last call (peak-hold reset) plus drop/underrun counters. The monitor appears as kind "monitor".
@@ -247,13 +293,13 @@ impl EngineHandle {
         v
     }
 
-    pub fn stop(mut self) { self.shutdown(); }
-    fn shutdown(&mut self) {
-        if let Some(tx) = self.stop.take() { let _ = tx.send(()); }
-        if let Some(j) = self.join.take() { let _ = j.join(); }
+    /// Close every stream. Returns when the devices are released; the handle itself stays usable (but silent).
+    pub fn stop(&self) {
+        let r = lock(&self.running).take();
+        if let Some((tx, join)) = r { let _ = tx.send(()); let _ = join.join(); }
     }
 }
-impl Drop for EngineHandle { fn drop(&mut self) { self.shutdown(); } }
+impl Drop for EngineHandle { fn drop(&mut self) { self.stop(); } }
 
 // ---------------------------------------------------------------- stream construction
 
@@ -308,6 +354,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
         let mut scratch = vec![0.0f32; CHUNK * 2];
         let mut gain_prev = if c.muted { 0.0 } else { c.volume };
         let cb = move |data: &[f32], _: &cpal::InputCallbackInfo| {
+            flush_denormals();
             let strip = &sh2.channels[ci];
             for chunk in data.chunks(CHUNK * nch) {
                 let frames = chunk.len() / nch;
@@ -322,11 +369,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                 apply_ramp(buf, &mut gain_prev, target);
                 strip.peak.max(peak_of(buf));
                 for o in outs_p.iter_mut() {
-                    if o.prod.slots() >= buf.len() {
-                        for &s in buf.iter() { let _ = o.prod.push(s); }
-                    } else {
-                        strip.dropped.fetch_add(1, Relaxed);
-                    }
+                    if !push(&mut o.prod, buf) { strip.dropped.fetch_add(1, Relaxed); }
                 }
             }
         };
@@ -350,18 +393,21 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
         let mut tmp = vec![0.0f32; CHUNK * 2];
         let mut gain_prev = if m.muted { 0.0 } else { m.volume };
         let cb = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            flush_denormals();
             let strip = &sh2.mixes[mi];
             for chunk in data.chunks_mut(CHUNK * nch) {
                 let frames = chunk.len() / nch;
                 let mix = &mut mixbuf[..frames * 2];
                 mix.fill(0.0);
                 for (k, (rd, ri, last_ur, _)) in readers.iter_mut().enumerate() {
-                    let t = &mut tmp[..frames * 2];
-                    rd.read(t);
-                    if rd.underruns > *last_ur { strip.dropped.fetch_add(rd.underruns - *last_ur, Relaxed); *last_ur = rd.underruns; }
                     let route = &sh2.routes[*ri];
-                    if let Ok(mut ch) = route.chain.try_lock() { for e in ch.iter_mut() { e.process(t); } } // effects on this crosspoint only
                     let target = if route.muted.load(Relaxed) || route.blocked { 0.0 } else { route.gain.get() };
+                    // most crosspoints of a table are off: keep their ring empty and skip the work
+                    if target == 0.0 && route_gain_prev[k] == 0.0 { rd.flush(); continue; }
+                    let t = &mut tmp[..frames * 2];
+                    if !rd.read(t) { continue; } // still filling up after being off: nothing to mix yet
+                    if rd.underruns > *last_ur { strip.dropped.fetch_add(rd.underruns - *last_ur, Relaxed); *last_ur = rd.underruns; }
+                    if let Ok(mut ch) = route.chain.try_lock() { for e in ch.iter_mut() { e.process(t); } } // effects on this crosspoint only
                     apply_ramp(t, &mut route_gain_prev[k], target);
                     for (d, s) in mix.iter_mut().zip(t.iter()) { *d += *s; }
                 }
@@ -371,7 +417,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                 for s in mix.iter_mut() { *s = s.clamp(-1.0, 1.0); }
                 strip.peak.max(peak_of(mix));
                 if let Some(p) = mon_prod.as_mut() {
-                    if sh2.monitor.mix.load(Relaxed) == mi && p.slots() >= mix.len() { for &s in mix.iter() { let _ = p.push(s); } }
+                    if sh2.monitor.mix.load(Relaxed) == mi { push(p, mix); }
                 }
                 for (i, fr) in chunk.chunks_exact_mut(nch).enumerate() {
                     fr.fill(0.0);
@@ -401,7 +447,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
             for chunk in data.chunks_mut(CHUNK * nch) {
                 let frames = chunk.len() / nch;
                 let t = &mut tmp[..frames * 2];
-                if sel < readers.len() && !mon_blocked[sel] { readers[sel].read(t); } else { t.fill(0.0); }
+                if sel < readers.len() && !mon_blocked[sel] { let _ = readers[sel].read(t); } else { t.fill(0.0); }
                 let target = if mon.muted.load(Relaxed) { 0.0 } else { mon.volume.get() };
                 apply_ramp(t, &mut gain_prev, target);
                 for s in t.iter_mut() { *s = s.clamp(-1.0, 1.0); }
@@ -422,6 +468,11 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
     // Start outputs first so they are ready to pull when inputs begin to push.
     for s in streams.iter().rev() { if let Err(e) = s.play() { failures.push(format!("cannot start a stream: {e}")); } }
     Ok((streams, failures))
+}
+
+/// Push a whole block or nothing.
+fn push(p: &mut Producer<f32>, b: &[f32]) -> bool {
+    match p.write_chunk_uninit(b.len()) { Ok(c) => { c.fill_from_iter(b.iter().copied()); true } Err(_) => false }
 }
 
 fn peak_of(b: &[f32]) -> f32 { b.iter().fold(0.0f32, |m, x| m.max(x.abs())) }

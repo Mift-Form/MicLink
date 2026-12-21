@@ -4,6 +4,10 @@
 //! default devices back.
 use std::io::{BufRead, BufReader, Write};
 
+/// Adding or removing a cable blanks the Windows chimes and puts the default devices back afterwards. Two at once
+/// would save each other's temporary values and "restore" those, losing the user's sounds: strictly one at a time.
+static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const PIPE: &str = r"\\.\pipe\VirtualCables";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +55,7 @@ pub fn recording_name(cable: &str) -> String { format!("Microphone ({cable})") }
 pub fn add(name: &str) -> anyhow::Result<Cable> {
     let name = clean_name(name);
     anyhow::ensure!(!name.is_empty(), "cable name is empty");
+    let _one = crate::plugin::lock(&BUSY);
     let _quiet = crate::quiet::silence();
     let before = crate::policy::save_defaults();
     let reply = call(serde_json::json!({"op": "add", "name": name}))?;
@@ -66,6 +71,7 @@ pub fn add(name: &str) -> anyhow::Result<Cable> {
 }
 
 pub fn remove(serial: &str) -> anyhow::Result<()> {
+    let _one = crate::plugin::lock(&BUSY);
     let _quiet = crate::quiet::silence();
     let before = crate::policy::save_defaults();
     call(serde_json::json!({"op": "remove", "serial": serial}))?;

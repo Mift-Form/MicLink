@@ -1,3 +1,4 @@
+use crate::plugin::Format;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -110,7 +111,7 @@ pub struct BandCfg {
     pub q: f32,
 }
 
-/// An effect in a chain. `Vst3` is reserved: plugin hosting is the next phase.
+/// An effect in a chain.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FxCfg {
@@ -129,6 +130,17 @@ pub enum FxCfg {
     },
     /// VST3 plugin (path to the .vst3 bundle). `state` = base64 plugin state, filled when saving.
     Vst3 { path: String, #[serde(default)] state: Option<String> },
+    /// VST2 plugin (path to the 64-bit .dll).
+    Vst2 { path: String, #[serde(default)] state: Option<String> },
+}
+
+impl FxCfg {
+    pub fn plugin(format: Format, path: String) -> Self { match format { Format::Vst3 => FxCfg::Vst3 { path, state: None }, Format::Vst2 => FxCfg::Vst2 { path, state: None } } }
+    /// Format, path and saved state (base64) if this effect is a plugin.
+    pub fn as_plugin(&self) -> Option<(Format, &str, &Option<String>)> {
+        match self { FxCfg::Vst3 { path, state } => Some((Format::Vst3, path, state)), FxCfg::Vst2 { path, state } => Some((Format::Vst2, path, state)), _ => None }
+    }
+    pub fn plugin_state_mut(&mut self) -> Option<&mut Option<String>> { match self { FxCfg::Vst3 { state, .. } | FxCfg::Vst2 { state, .. } => Some(state), _ => None } }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,6 +158,9 @@ pub struct Config {
     /// Check GitHub releases and update MicLink by itself.
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// Extra folders to look for VST2 plugins in (they have no single standard place).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vst2_dirs: Vec<PathBuf>,
 }
 
 fn one() -> f32 { 1.0 }
@@ -182,7 +197,10 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(p) = path.parent() { std::fs::create_dir_all(p)?; }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)?;
+        // write a new file, then swap it in: a crash or power cut midway must never leave a truncated setup behind
+        let tmp = path.with_extension("json.tmp");
+        { use std::io::Write; let mut f = std::fs::File::create(&tmp)?; f.write_all(serde_json::to_string_pretty(self)?.as_bytes())?; f.sync_all()?; }
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -207,6 +225,7 @@ impl Config {
             autostart: false,
             monitor: None,
             auto_update: true,
+            vst2_dirs: vec![],
             channels: vec![ChannelCfg { kind: SourceKind::Capture, device: Some("Mic In (Elgato Wave:3)".into()), ..ChannelCfg::new("mic", "Wave:3 Mic") }],
             mixes: vec![MixCfg { device: Some("Headphones (Elgato Wave:3)".into()), ..MixCfg::new("monitor", "Headphones") }],
             routes: vec![RouteCfg { channel: "mic".into(), mix: "monitor".into(), gain: 1.0, muted: false, enabled: Some(true), fx: vec![], fx_on: vec![] }],

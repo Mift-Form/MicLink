@@ -10,3 +10,22 @@ pub fn animations_enabled() -> bool {
         on.as_bool()
     }
 }
+
+/// Held for as long as this copy of MicLink runs.
+pub struct Instance(windows::Win32::Foundation::HANDLE);
+impl Drop for Instance { fn drop(&mut self) { unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); } } }
+
+/// `None` if MicLink is already running; its window is brought to the front instead.
+pub fn claim_single_instance() -> Option<Instance> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    unsafe {
+        let h = CreateMutexW(None, false, w!("Local\\MicLink.Instance")).ok()?;
+        if GetLastError() != ERROR_ALREADY_EXISTS { return Some(Instance(h)); }
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        if let Ok(win) = FindWindowW(w!("Window Class"), w!("MicLink")) { if IsIconic(win).as_bool() { let _ = ShowWindow(win, SW_RESTORE); } let _ = SetForegroundWindow(win); }
+        None
+    }
+}

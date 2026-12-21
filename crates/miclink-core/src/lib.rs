@@ -6,10 +6,13 @@ pub mod devices;
 pub mod dsp;
 pub mod engine;
 pub mod policy;
+pub mod plugin;
+pub mod plugin_window;
 pub mod quiet;
 pub mod resample;
 pub mod router;
 pub mod update;
+pub mod vst2;
 pub mod vst3;
 
 pub use config::Config;

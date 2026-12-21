@@ -1,6 +1,7 @@
 //! Default audio endpoints (Windows' "default device"). Uses the undocumented-but-stable `IPolicyConfig`
 //! COM interface (same one SoundSwitch/nircmd use). Needed because Windows makes every newly attached USB
 //! audio device the default, which includes each virtual cable we create.
+#![allow(non_snake_case)] // COM method names
 use std::ffi::c_void;
 use windows::core::{interface, GUID, HRESULT, IUnknown, PCWSTR};
 use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};

@@ -1,6 +1,6 @@
 //! Flat Wave-Link-like theme: dark/light follow the system, tiles on a quiet background, pill faders,
 //! drawn glyphs (no emoji, no bitmaps, no gradients, no shadows). 8px-ish grid.
-use eframe::egui::{self, epaint::Shadow, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Theme, Vec2};
+use eframe::egui::{self, epaint::Shadow, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Theme, Vec2};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -25,7 +25,6 @@ pub struct Pal {
     // aliases used by generic widgets
     pub surface: Color32,
     pub raised: Color32,
-    pub border: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
@@ -36,13 +35,13 @@ pub fn pal(dark: bool) -> Pal {
               text: rgb(0xF2, 0xF2, 0xF2), muted: rgb(0xA0, 0xA0, 0xA0), accent: rgb(0x7B, 0xA6, 0xFF),
               danger: rgb(0xFF, 0x6B, 0x62), danger_tile: rgb(0x4A, 0x22, 0x22), elevated: rgb(0x1F, 0x1F, 0x1F), card: rgb(0x2B, 0x2B, 0x2B), ok: rgb(0x4C, 0xD0, 0x7A), warn: rgb(0xE3, 0xB3, 0x41),
               track: rgb(0x45, 0x45, 0x45), track_fill: rgb(0x5E, 0x5E, 0x5E), thumb: rgb(0xB0, 0xB0, 0xB0),
-              surface: rgb(0x2D, 0x2D, 0x2D), raised: rgb(0x38, 0x38, 0x38), border: rgb(0x3D, 0x3D, 0x3D) }
+              surface: rgb(0x2D, 0x2D, 0x2D), raised: rgb(0x38, 0x38, 0x38) }
     } else {
         Pal { bg: rgb(0xF3, 0xF3, 0xF3), sidebar: rgb(0xEA, 0xEA, 0xEA), tile: rgb(0xFF, 0xFF, 0xFF), tile_hover: rgb(0xF7, 0xF7, 0xF7), tile_border: rgb(0xE2, 0xE2, 0xE2),
               text: rgb(0x16, 0x16, 0x16), muted: rgb(0x5C, 0x5C, 0x5C), accent: rgb(0x2B, 0x5B, 0xD7),
               danger: rgb(0xC4, 0x30, 0x2B), danger_tile: rgb(0xF9, 0xDD, 0xDA), elevated: rgb(0xFF, 0xFF, 0xFF), card: rgb(0xF2, 0xF2, 0xF2), ok: rgb(0x1B, 0x8A, 0x4C), warn: rgb(0xA8, 0x74, 0x0B),
               track: rgb(0xD4, 0xD4, 0xD4), track_fill: rgb(0xA8, 0xA8, 0xA8), thumb: rgb(0x6A, 0x6A, 0x6A),
-              surface: rgb(0xFF, 0xFF, 0xFF), raised: rgb(0xEE, 0xEE, 0xEE), border: rgb(0xDD, 0xDD, 0xDD) }
+              surface: rgb(0xFF, 0xFF, 0xFF), raised: rgb(0xEE, 0xEE, 0xEE) }
     };
     p.surface = p.tile;
     p
@@ -109,13 +108,6 @@ fn style_for(theme: Theme) -> impl FnOnce(&mut egui::Style) {
     }
 }
 
-/// Install fonts + both themes. The active one follows the system (override for testing: MICLINK_THEME=light|dark).
-/// (Re)build both themes from the current palette (call again if the palette changes).
-pub fn apply_styles(ctx: &egui::Context) {
-    ctx.style_mut_of(Theme::Dark, style_for(Theme::Dark));
-    ctx.style_mut_of(Theme::Light, style_for(Theme::Light));
-}
-
 pub fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
@@ -135,7 +127,7 @@ pub fn setup(ctx: &egui::Context) {
 // ---------------------------------------------------------------- glyphs (drawn)
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Glyph { ChevronUp, Apps, Trash, Search, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Device, Chevron }
+pub enum Glyph { ChevronUp, Apps, Trash, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Chevron, Window, Folder }
 
 fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: f32) {
     let at = |x: f32, y: f32| Pos2::new(c.x + x * scale, c.y + y * scale);
@@ -191,10 +183,6 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: 
             painter.line_segment([at(-1.5, 0.0), at(-1.5, 5.5)], st);
             painter.line_segment([at(1.5, 0.0), at(1.5, 5.5)], st);
         }
-        Glyph::Search => {
-            painter.circle_stroke(at(-1.5, -1.5), 5.0 * scale, st);
-            painter.line_segment([at(2.2, 2.2), at(7.5, 7.5)], Stroke::new(2.0 * scale.max(0.9), col));
-        }
         Glyph::Gear => {
             painter.circle_stroke(c, 3.0 * scale, st);
             for i in 0..8 { let a = i as f32 * std::f32::consts::TAU / 8.0; painter.line_segment([at(5.0 * a.cos(), 5.0 * a.sin()), at(7.5 * a.cos(), 7.5 * a.sin())], Stroke::new(2.2 * scale.max(0.9), col)); }
@@ -206,11 +194,11 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: 
                 painter.circle_filled(at([-2.0, 3.0, -4.0][i], *k), 2.2 * scale, col);
             }
         }
-        Glyph::Device => {
-            painter.rect_stroke(Rect::from_min_max(at(-5.0, -8.0), at(5.0, 8.0)), 3.0, st, egui::StrokeKind::Middle);
-            painter.circle_stroke(at(0.0, 2.0), 2.5 * scale, st);
-            painter.line_segment([at(-2.0, -5.0), at(2.0, -5.0)], st);
+        Glyph::Window => {
+            painter.rect_stroke(Rect::from_min_max(at(-7.5, -6.0), at(7.5, 6.5)), 2.0, st, egui::StrokeKind::Middle);
+            painter.line_segment([at(-7.5, -2.5), at(7.5, -2.5)], st);
         }
+        Glyph::Folder => { painter.add(egui::Shape::closed_line(vec![at(-7.5, -5.5), at(-2.0, -5.5), at(0.0, -3.0), at(7.5, -3.0), at(7.5, 6.0), at(-7.5, 6.0)], st)); }
     }
 }
 
@@ -303,10 +291,6 @@ pub fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(egui::RichText::new(text.into()).size(12.0).color(c.muted));
 }
 
-pub fn text_at(painter: &egui::Painter, pos: Pos2, align: Align2, s: &str, size: f32, col: Color32) {
-    painter.text(pos, align, s, FontId::proportional(size), col);
-}
-
 /// Paint a glyph at a point (for custom-laid-out spots such as sidebar rows).
 pub fn glyph_at(ui: &egui::Ui, center: Pos2, g: Glyph, col: Color32) { paint_glyph(ui.painter(), center, g, col, 1.0); }
 
@@ -347,15 +331,6 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-/// Rotating arc for "working" states.
-pub fn spinner(ui: &egui::Ui, center: Pos2, radius: f32, col: Color32) {
-    let t = ui.input(|i| i.time) as f32;
-    let a0 = t * 5.0;
-    let pts: Vec<Pos2> = (0..=18).map(|i| { let a = a0 + i as f32 * 0.22; Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()) }).collect();
-    ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, col)));
-    ui.ctx().request_repaint();
-}
-
 /// Effect colours: each kind has its own hue so a chain reads at a glance.
 pub fn fx_color(kind: &str, dark: bool) -> Color32 {
     let (d, l) = match kind {
@@ -369,36 +344,55 @@ pub fn fx_color(kind: &str, dark: bool) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// Labelled parameter slider: `label  ───●───  value unit`. Returns true while the value changes.
+/// Labelled parameter slider: `label  â”€â”€â”€â—â”€â”€â”€  value unit`. Returns true while the value changes.
 pub fn param_slider(ui: &mut egui::Ui, label: &str, v: &mut f32, min: f32, max: f32, unit: &str, color: Color32, log: bool) -> bool {
+    let mut t = if log { ((*v).max(min).ln() - min.ln()) / (max.ln() - min.ln()) } else { (*v - min) / (max - min) };
+    let txt = if unit.is_empty() { format!("{:.2}", *v) } else if unit == "Hz" && *v >= 1000.0 { format!("{:.1} kHz", *v / 1000.0) } else if unit == ":1" { format!("{:.1}:1", *v) } else if unit == "ms" || unit == "Hz" { format!("{:.0} {unit}", *v) } else { format!("{:+.1} {unit}", *v) };
+    if !param_row(ui, label, &mut t, &txt, color, 0) { return false; }
+    *v = if log { (min.ln() + t * (max.ln() - min.ln())).exp() } else { min + t * (max - min) };
+    true
+}
+
+/// One parameter: name, slider and value in fixed columns, so every row of every effect lines up.
+/// `t` is 0..1; `steps` > 0 makes it snap to that many intervals. Arrow keys move it when focused.
+pub fn param_row(ui: &mut egui::Ui, label: &str, t: &mut f32, value: &str, color: Color32, steps: i32) -> bool {
+    const LABEL: f32 = 112.0;
+    const VALUE: f32 = 78.0;
     let c = p(ui);
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(Vec2::new(96.0, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| { ui.label(egui::RichText::new(label).size(13.0).color(c.muted)); });
-        let w = (ui.available_width() - 84.0).max(60.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click_and_drag());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let (x0, x1) = (rect.left() + 7.0, rect.right() - 7.0);
-        let to_t = |x: f32| ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-        let from_t = |t: f32| if log { (min.ln() + t * (max.ln() - min.ln())).exp() } else { min + t * (max - min) };
-        let cur_t = if log { ((*v).max(min).ln() - min.ln()) / (max.ln() - min.ln()) } else { (*v - min) / (max - min) };
-        if resp.dragged() || resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() { let n = from_t(to_t(pos.x)); if (n - *v).abs() > 1e-6 { *v = n; changed = true; } }
-        }
-        if resp.double_clicked() { /* keep: no default known here */ }
-        let hover = ease(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.dragged(), 0.12);
-        let cy = rect.center().y;
-        let track = Rect::from_min_max(Pos2::new(rect.left(), cy - 3.0), Pos2::new(rect.right(), cy + 3.0));
-        ui.painter().rect_filled(track, 3.0, c.track);
-        let tx = x0 + (x1 - x0) * cur_t.clamp(0.0, 1.0);
-        let mut fill = track;
-        fill.set_right(tx);
-        ui.painter().rect_filled(fill, 3.0, color);
-        ui.painter().circle_filled(Pos2::new(tx, cy), 6.0 + 2.0 * hover, c.text);
-        ui.painter().circle_stroke(Pos2::new(tx, cy), 6.0 + 2.0 * hover, Stroke::new(2.0, color));
-        let txt = if unit.is_empty() { format!("{:.2}", *v) } else if unit == "Hz" && *v >= 1000.0 { format!("{:.1} kHz", *v / 1000.0) } else if unit == ":1" { format!("{:.1}:1", *v) } else if unit == "ms" || unit == "Hz" { format!("{:.0} {unit}", *v) } else { format!("{:+.1} {unit}", *v) };
-        ui.allocate_ui_with_layout(Vec2::new(76.0, 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new(txt).size(13.0).monospace()); });
-    });
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    let clipped = |s: &str, w: f32, font: FontId, col: Color32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), font, col);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(w);
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    let g = clipped(label, LABEL - 6.0, FontId::proportional(13.0), c.muted);
+    let elided = g.elided;
+    ui.painter().galley(Pos2::new(row.left(), row.center().y - g.size().y / 2.0), g, c.muted);
+    let g = clipped(value, VALUE - 4.0, FontId::proportional(13.0), c.text);
+    ui.painter().galley(Pos2::new(row.right() - g.size().x, row.center().y - g.size().y / 2.0), g, c.text);
+    if elided { ui.interact(Rect::from_min_size(row.min, Vec2::new(LABEL, row.height())), ui.next_auto_id().with("name"), Sense::hover()).on_hover_text(label); }
+
+    let rect = Rect::from_min_max(Pos2::new(row.left() + LABEL, row.top()), Pos2::new(row.right() - VALUE - 8.0, row.bottom()));
+    let resp = ui.interact(rect, ui.next_auto_id().with(label), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.skip_ahead_auto_ids(1);
+    let (x0, x1) = (rect.left() + 8.0, rect.right() - 8.0);
+    let snap = |x: f32| if steps > 0 { (x * steps as f32).round() / steps as f32 } else { x }.clamp(0.0, 1.0);
+    let mut n = *t;
+    if resp.dragged() || resp.clicked() { if let Some(pos) = resp.interact_pointer_pos() { n = snap((pos.x - x0) / (x1 - x0)); } }
+    if resp.has_focus() {
+        let d = ui.input(|i| i.key_pressed(egui::Key::ArrowRight) as i32 - i.key_pressed(egui::Key::ArrowLeft) as i32) as f32;
+        if d != 0.0 { n = snap(n + d * if steps > 0 { 1.0 / steps as f32 } else { 0.01 }); }
+    }
+    let changed = (n - *t).abs() > 1e-6;
+    *t = n;
+    let hv = ease(ui.ctx(), resp.id.with("h"), resp.hovered() || resp.dragged(), 0.12);
+    let (cy, tx) = (rect.center().y, x0 + (x1 - x0) * n.clamp(0.0, 1.0));
+    let track = Rect::from_min_max(Pos2::new(rect.left(), cy - 2.5), Pos2::new(rect.right(), cy + 2.5));
+    ui.painter().rect_filled(track, 2.5, c.track);
+    ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(tx, track.bottom())), 2.5, color);
+    ui.painter().circle_filled(Pos2::new(tx, cy), 6.5 + 1.5 * hv, color);
+    ui.painter().circle_filled(Pos2::new(tx, cy), 3.0, c.card);
+    if resp.has_focus() { ui.painter().rect_stroke(rect, 6.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Outside); }
     changed
 }
 

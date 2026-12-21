@@ -55,6 +55,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Run { seconds, quiet } => {
             let cfg = Config::load(&path).map_err(|e| anyhow::anyhow!("cannot load {}: {e} (try `miclink init`)", path.display()))?;
             let h = Engine::start(&cfg)?;
+            for f in h.failures.iter().chain(&h.fx_failures) { eprintln!("warning: {f}"); }
             println!("running ({} channels, {} mixes). Ctrl+C to stop.", cfg.channels.len(), cfg.mixes.len());
             let t0 = std::time::Instant::now();
             loop {

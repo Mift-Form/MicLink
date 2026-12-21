@@ -1,13 +1,18 @@
 //! Real-time safe DSP. All processing is on interleaved stereo f32 buffers; no allocation in `process`.
 use crate::config::{BandCfg, BandKind, FxCfg};
+use crate::plugin::{Handle, Plugin, PluginFx};
+use base64::Engine as _;
 use std::f32::consts::PI;
 
 pub trait Effect: Send {
     fn prepare(&mut self, sample_rate: f32);
-    /// Serialized plugin state (VST3 only).
-    fn save_state(&mut self) -> Option<Vec<u8>> { None }
-    /// Handle to the live plugin, to open its editor (VST3 only).
-    fn vst3_plugin(&self) -> Option<std::sync::Arc<std::sync::Mutex<vst3_host::Plugin>>> { None }
+    /// Take over new settings without losing the running state (filter memory, envelopes), so moving a slider
+    /// does not click. `false` = this needs a new effect.
+    fn update(&mut self, _cfg: &FxCfg) -> bool { false }
+    /// Handle to the live plugin (VST2/VST3 only).
+    fn plugin(&self) -> Option<Handle> { None }
+    /// Identifies a stand-in whose plugin is still loading.
+    fn token(&self) -> Option<u64> { None }
     /// Bypass switch: a disabled effect passes audio through untouched.
     fn set_enabled(&mut self, _on: bool) {}
     fn enabled(&self) -> bool { true }
@@ -18,19 +23,45 @@ pub trait Effect: Send {
 pub fn db_to_lin(db: f32) -> f32 { 10f32.powf(db / 20.0) }
 pub fn lin_to_db(x: f32) -> f32 { 20.0 * x.max(1e-9).log10() }
 
-/// Build an effect from config. Vst3 isn't hosted yet.
+/// Build an effect from config. Loading a plugin takes a while: never call this on an audio thread.
 pub fn build_effect(cfg: &FxCfg, sample_rate: f32) -> anyhow::Result<Box<dyn Effect>> {
     let mut fx: Box<dyn Effect> = match cfg {
-        FxCfg::Gain { db } => Box::new(GainFx { g: db_to_lin(*db) }),
+        FxCfg::Gain { db } => Box::new(GainFx { g: db_to_lin(*db), target: db_to_lin(*db) }),
         FxCfg::Eq { bands } => Box::new(Eq::new(bands)),
         FxCfg::Gate { threshold_db, release_ms } => Box::new(Gate::new(*threshold_db, *release_ms)),
         FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
             Box::new(Compressor::new(*threshold_db, *ratio, *attack_ms, *release_ms, *makeup_db))
         }
-        FxCfg::Vst3 { path, state } => return Ok(Box::new(Switchable { inner: Box::new(crate::vst3::Vst3Fx::load(path, state.as_deref(), sample_rate)?), on: true })),
+        FxCfg::Vst3 { .. } | FxCfg::Vst2 { .. } => {
+            let (format, path, state) = cfg.as_plugin().unwrap();
+            anyhow::ensure!(!crate::plugin::is_blocked(path), "'{path}' is not safe to load");
+            let state = state.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
+            Box::new(PluginFx(Plugin::load(format, path, state.as_deref(), sample_rate)?))
+        }
     };
     fx.prepare(sample_rate);
     Ok(Box::new(Switchable { inner: fx, on: true }))
+}
+
+/// Stand-in for a plugin that is loading or could not be loaded: audio passes through unchanged.
+pub fn placeholder(token: Option<u64>) -> Box<dyn Effect> { Box::new(Placeholder(token)) }
+struct Placeholder(Option<u64>);
+impl Effect for Placeholder {
+    fn prepare(&mut self, _: f32) {}
+    fn process(&mut self, _: &mut [f32]) {}
+    fn token(&self) -> Option<u64> { self.0 }
+}
+
+/// Treat denormal numbers as zero on this thread. Filters decaying into silence otherwise get many times slower.
+#[inline]
+pub fn flush_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let mut csr = 0u32;
+        std::arch::asm!("stmxcsr [{0}]", in(reg) &mut csr, options(nostack));
+        csr |= 0x8040; // flush-to-zero + denormals-are-zero
+        std::arch::asm!("ldmxcsr [{0}]", in(reg) &csr, options(nostack));
+    }
 }
 
 /// Wraps every effect so it can be switched off without removing it.
@@ -38,16 +69,21 @@ struct Switchable { inner: Box<dyn Effect>, on: bool }
 impl Effect for Switchable {
     fn prepare(&mut self, sr: f32) { self.inner.prepare(sr) }
     fn process(&mut self, buf: &mut [f32]) { if self.on { self.inner.process(buf) } }
-    fn save_state(&mut self) -> Option<Vec<u8>> { self.inner.save_state() }
-    fn vst3_plugin(&self) -> Option<std::sync::Arc<std::sync::Mutex<vst3_host::Plugin>>> { self.inner.vst3_plugin() }
+    fn update(&mut self, cfg: &FxCfg) -> bool { self.inner.update(cfg) }
+    fn plugin(&self) -> Option<Handle> { self.inner.plugin() }
+    fn token(&self) -> Option<u64> { self.inner.token() }
     fn set_enabled(&mut self, on: bool) { self.on = on }
     fn enabled(&self) -> bool { self.on }
 }
 
-struct GainFx { g: f32 }
+/// `g` follows `target` over a few ms, so changes are click-free.
+struct GainFx { g: f32, target: f32 }
 impl Effect for GainFx {
     fn prepare(&mut self, _: f32) {}
-    fn process(&mut self, buf: &mut [f32]) { for s in buf { *s *= self.g; } }
+    fn update(&mut self, cfg: &FxCfg) -> bool { if let FxCfg::Gain { db } = cfg { self.target = db_to_lin(*db); true } else { false } }
+    fn process(&mut self, buf: &mut [f32]) {
+        for fr in buf.chunks_exact_mut(2) { self.g += (self.target - self.g) * 0.005; fr[0] *= self.g; fr[1] *= self.g; }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -104,14 +140,22 @@ impl Coef {
     }
 }
 
-pub struct Eq { bands: Vec<BandCfg>, coefs: Vec<Coef>, st: Vec<[State; 2]> }
+pub struct Eq { bands: Vec<BandCfg>, coefs: Vec<Coef>, st: Vec<[State; 2]>, fs: f32 }
 impl Eq {
     pub fn new(bands: &[BandCfg]) -> Self {
-        Eq { bands: bands.to_vec(), coefs: vec![Coef::default(); bands.len()], st: vec![[State::default(); 2]; bands.len()] }
+        Eq { bands: bands.to_vec(), coefs: vec![Coef::default(); bands.len()], st: vec![[State::default(); 2]; bands.len()], fs: 48000.0 }
     }
 }
 impl Effect for Eq {
+    fn update(&mut self, cfg: &FxCfg) -> bool {
+        let FxCfg::Eq { bands } = cfg else { return false };
+        if bands.len() != self.bands.len() { return false; }
+        self.bands.copy_from_slice(bands);
+        self.prepare(self.fs);
+        true
+    }
     fn prepare(&mut self, fs: f32) {
+        self.fs = fs;
         for (c, b) in self.coefs.iter_mut().zip(&self.bands) { *c = Coef::design(b, fs); }
     }
     fn process(&mut self, buf: &mut [f32]) {
@@ -133,6 +177,12 @@ impl Gate {
     }
 }
 impl Effect for Gate {
+    fn update(&mut self, cfg: &FxCfg) -> bool {
+        let FxCfg::Gate { threshold_db, release_ms } = cfg else { return false };
+        (self.thr, self.rel_ms) = (db_to_lin(*threshold_db), *release_ms);
+        self.prepare(self.fs);
+        true
+    }
     fn prepare(&mut self, fs: f32) { self.fs = fs; self.rel = time_coef(self.rel_ms, fs); }
     fn process(&mut self, buf: &mut [f32]) {
         let atk = time_coef(2.0, self.fs); // fast open, avoids clipping first syllable
@@ -148,14 +198,20 @@ impl Effect for Gate {
     }
 }
 
-pub struct Compressor { thr_db: f32, ratio: f32, atk_ms: f32, rel_ms: f32, makeup: f32, atk: f32, rel: f32, env_db: f32 }
+pub struct Compressor { thr_db: f32, ratio: f32, atk_ms: f32, rel_ms: f32, makeup: f32, atk: f32, rel: f32, env_db: f32, fs: f32 }
 impl Compressor {
     pub fn new(thr_db: f32, ratio: f32, atk_ms: f32, rel_ms: f32, makeup_db: f32) -> Self {
-        Compressor { thr_db, ratio: ratio.max(1.0), atk_ms, rel_ms, makeup: db_to_lin(makeup_db), atk: 0.0, rel: 0.0, env_db: -120.0 }
+        Compressor { thr_db, ratio: ratio.max(1.0), atk_ms, rel_ms, makeup: db_to_lin(makeup_db), atk: 0.0, rel: 0.0, env_db: -120.0, fs: 48000.0 }
     }
 }
 impl Effect for Compressor {
-    fn prepare(&mut self, fs: f32) { self.atk = time_coef(self.atk_ms, fs); self.rel = time_coef(self.rel_ms, fs); }
+    fn update(&mut self, cfg: &FxCfg) -> bool {
+        let FxCfg::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } = cfg else { return false };
+        (self.thr_db, self.ratio, self.atk_ms, self.rel_ms, self.makeup) = (*threshold_db, ratio.max(1.0), *attack_ms, *release_ms, db_to_lin(*makeup_db));
+        self.prepare(self.fs);
+        true
+    }
+    fn prepare(&mut self, fs: f32) { self.fs = fs; self.atk = time_coef(self.atk_ms, fs); self.rel = time_coef(self.rel_ms, fs); }
     fn process(&mut self, buf: &mut [f32]) {
         for fr in buf.chunks_exact_mut(2) {
             let l = lin_to_db(fr[0].abs().max(fr[1].abs()));
@@ -224,6 +280,17 @@ mod tests {
         let mut s = sine(440.0, fs, 48000, 0.8);
         c.process(&mut s);
         assert!(rms(&s[24000..]) < 0.8 / 2f32.sqrt() * 0.6);
+    }
+
+    #[test]
+    fn eq_slider_moves_do_not_click() {
+        // a 200 Hz tone through an EQ whose gain creeps up, as when dragging a slider: no jump between samples
+        let band = |g: f32| FxCfg::Eq { bands: vec![BandCfg { kind: BandKind::Peak, freq: 200.0, gain_db: g, q: 1.0 }] };
+        let mut fx = build_effect(&band(6.0), 48000.0).unwrap();
+        let mut b = sine(200.0, 48000.0, 9600, 0.3);
+        for (i, blk) in b.chunks_mut(960).enumerate() { assert!(fx.update(&band(6.0 + i as f32 * 0.1))); fx.process(blk); }
+        let jump = b.chunks_exact(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).skip(500).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.3 * 2.5 * 2.0 * PI * 200.0 / 48000.0, "jump {jump}");
     }
 
     #[test]

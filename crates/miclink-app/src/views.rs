@@ -1,7 +1,7 @@
 //! Main screen: sidebar, title with the "listening to" controls, and the inputs x outputs matrix.
 //! Every strip uses the same fixed slots (icon | name | mute | fader | action) so rows line up exactly,
 //! and crosspoint content is centred in its tile.
-use crate::theme::{activity_color, appear, caption, ease, fader, glyph_at, glyph_button, icon_tile, left_label, lerp_color, p, spinner, strip_icon, tile, tile_hue, Glyph};
+use crate::theme::{activity_color, appear, caption, ease, fader, glyph_at, glyph_button, icon_tile, left_label, lerp_color, p, strip_icon, tile, tile_hue, Glyph};
 use crate::{App, Pending, Popup, Target};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
 use miclink_core::config::SourceKind;
@@ -15,7 +15,8 @@ const GAP: f32 = 10.0;
 // fixed slots (px) inside tiles; each tile has 10 px side padding
 const ICON: f32 = 36.0;
 const BTN: f32 = 28.0;
-const NAME_W: f32 = 100.0;
+const NAME_W: f32 = 106.0;
+const OUT_NAME_W: f32 = 124.0;
 const ROW_FADER: f32 = 66.0;
 const CELL_FADER: f32 = 92.0;
 
@@ -33,31 +34,34 @@ fn nav_item(ui: &mut egui::Ui, glyph: Glyph, label: &str, selected: bool) -> egu
     resp
 }
 
+/// Section heading, in line with the icons below it.
+fn sidebar_title(ui: &mut egui::Ui, text: &str) {
+    let c = p(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.0), Sense::hover());
+    ui.painter().text(r.left_center() + Vec2::new(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(12.0), c.muted);
+}
+
 fn sidebar(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     let c = p(ui);
     ui.spacing_mut().item_spacing.y = 4.0;
-    ui.label(RichText::new("Devices").strong().size(14.0));
+    sidebar_title(ui, "Devices");
     ui.add_space(4.0);
     let hw: Vec<String> = app.in_names.iter().filter(|n| !n.contains("MicLink") && !n.contains("Virtual Audio")).take(4).cloned().collect();
     if hw.is_empty() { caption(ui, "No microphones found"); }
     for n in hw {
         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-        glyph_at(ui, r.left_center() + Vec2::new(18.0, 0.0), Glyph::Mic, c.muted);
-        ui.painter().with_clip_rect(r).text(r.left_center() + Vec2::new(36.0, 0.0), egui::Align2::LEFT_CENTER, crate::short_name(&n), egui::FontId::proportional(13.0), c.text);
+        glyph_at(ui, r.left_center() + Vec2::new(22.0, 0.0), Glyph::Mic, c.muted);
+        ui.painter().with_clip_rect(r).text(r.left_center() + Vec2::new(42.0, 0.0), egui::Align2::LEFT_CENTER, crate::short_name(&n), egui::FontId::proportional(13.0), c.text);
     }
     ui.add_space(8.0);
     let y = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, c.tile_border));
     ui.add_space(10.0);
-    ui.label(RichText::new("Tools").strong().size(14.0));
+    sidebar_title(ui, "Tools");
     ui.add_space(4.0);
     nav_item(ui, Glyph::Mixer, "Mixer", true);
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if nav_item(ui, Glyph::Gear, "Settings", app.settings_open).clicked() { pend.toggle_settings = true; }
-        if false {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| { ui.add_space(14.0); let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover()); spinner(ui, r.center(), 6.0, c.muted); caption(ui, "Working…"); });
-        }
     });
 }
 
@@ -78,7 +82,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     });
     // ---- output columns
     ui.horizontal(|ui| {
-        ui.add_space(LABEL_W);
+        ui.add_space(LABEL_W + GAP);
         for mi in 0..app.cfg.mixes.len() {
             let m = &app.cfg.mixes[mi];
             let t_in = appear(&ctx, egui::Id::new(("mixin", &m.id)), 0.25);
@@ -92,12 +96,13 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     icon_tile(ui, ICON, c.text, glyph, c.bg);
                     ui.add_space(10.0);
-                    ui.allocate_ui_with_layout(Vec2::new(118.0, ICON), Layout::top_down(Align::Min), |ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(OUT_NAME_W, ICON), Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_width(OUT_NAME_W); // short names must not pull the controls to the left
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add_space(1.0);
-                        left_label(ui, 118.0, 18.0, RichText::new(&m.name).strong().size(14.0));
+                        left_label(ui, OUT_NAME_W, 18.0, RichText::new(&m.name).strong().size(14.0));
                         let col = if gone { c.danger } else { c.muted };
-                        left_label(ui, 118.0, 16.0, RichText::new(sub).size(12.0).color(col));
+                        left_label(ui, OUT_NAME_W, 16.0, RichText::new(sub).size(12.0).color(col));
                     });
                     ui.add_space(8.0);
                     let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, BTN), Sense::hover());
@@ -135,6 +140,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     if strip_icon(ui, ICON, row_icon, fill, glyph, ink).clicked() { pend.edit = Some(Target::Channel(ci)); }
                     ui.add_space(10.0);
                     let nm = ui.allocate_ui_with_layout(Vec2::new(NAME_W, ICON), Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_width(NAME_W);
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.add_space(1.0);
                         let n = left_label(ui, NAME_W, 18.0, RichText::new(&c0.name).strong().size(14.0));
@@ -149,26 +155,21 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                     ui.add_space(8.0);
                     if fader(ui, &mut c0.volume, ROW_FADER) { pend.live = true; if let Some(h) = engine.as_ref() { let _ = h.set_channel_volume(&c0.id, c0.volume); } }
                     ui.add_space(8.0);
-                    if c0.pending {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(BTN), Sense::hover());
-                        spinner(ui, r.center(), 7.0, c.muted);
-                    } else if glyph_button(ui, Glyph::Bars, Some(activity_color(ui, level)), "Effects").clicked() { pend.fx = Some(Target::Channel(ci)); }
+                    if glyph_button(ui, Glyph::Bars, Some(activity_color(ui, level)), "Effects").clicked() { pend.fx = Some(Target::Channel(ci)); }
                 });
             }
             let (cid, ncol) = (cfg.channels[ci].id.clone(), cfg.mixes.len());
             for mi in 0..ncol {
                 let mid = cfg.mixes[mi].id.clone();
-                let pending = false;
                 let off = unavailable.contains(&format!("c:{cid}")) || unavailable.contains(&format!("m:{mid}"));
                 let blocked = engine.as_ref().is_some_and(|h| h.route_blocked(&cid, &mid));
                 let Some(r) = cfg.routes.iter_mut().find(|r| r.channel == cid && r.mix == mid) else { continue };
                 let on = r.enabled.unwrap_or(r.gain > 0.0);
                 let tid = egui::Id::new(("cell", ci, mi));
-                let red = ease(&ctx, tid.with("red"), on && r.muted && !blocked && !pending, 0.18);
+                let red = ease(&ctx, tid.with("red"), on && r.muted && !blocked, 0.18);
                 let fill = if red > 0.01 { lerp_color(c.tile, c.danger_tile, red) } else { c.tile };
                 let (bg, ()) = tile(ui, Vec2::new(CELL_W, TILE_H), fill, tid, |ui, hovered| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    if pending { caption(ui, "Creating…"); return; }
                     if off { caption(ui, "Unavailable"); return; }
                     if blocked { caption(ui, "Blocked: would feed back"); return; }
                     if !on { if hovered { caption(ui, "Click to route here"); } return; }
@@ -192,7 +193,7 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
                         }
                     } else { ui.allocate_exact_size(Vec2::splat(BTN), Sense::hover()); }
                 });
-                if !pending && !off && !blocked && !on && bg.clicked() {
+                if !off && !blocked && !on && bg.clicked() {
                     r.enabled = Some(true); r.muted = false; if r.gain <= 0.0 { r.gain = 1.0; }
                     pend.live = true;
                     if let Some(h) = engine.as_ref() { let _ = h.set_route_gain(&cid, &mid, r.gain); let _ = h.set_route_mute(&cid, &mid, false); }
@@ -223,12 +224,6 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Mixer").size(28.0).strong());
             });
-            if let Some(e) = app.error.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(e).color(c.danger));
-                    if glyph_button(ui, Glyph::Close, None, "Dismiss").clicked() { app.error = None; }
-                });
-            }
             ui.add_space(14.0);
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| matrix(app, ui, pend));
         });

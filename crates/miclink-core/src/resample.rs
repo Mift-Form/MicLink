@@ -30,7 +30,8 @@ impl DriftReader {
 
     /// Drop everything buffered and wait to re-prime (used when switching which mix is monitored).
     pub fn flush(&mut self) {
-        while self.cons.pop().is_ok() {}
+        let n = self.cons.slots();
+        if let Ok(c) = self.cons.read_chunk(n) { c.commit_all(); }
         self.primed = false;
         self.pos = 1.0;
     }
@@ -41,10 +42,11 @@ impl DriftReader {
     }
 
     /// Fill `out` (interleaved stereo) with resampled audio; silence on underrun.
-    pub fn read(&mut self, out: &mut [f32]) {
+    /// `false` while the buffer is still filling up (then `out` is silent).
+    pub fn read(&mut self, out: &mut [f32]) -> bool {
         // Wait until the ring has built up its target latency, then play.
         if !self.primed {
-            if (self.cons.slots() as f64) < self.target { out.fill(0.0); return; }
+            if (self.cons.slots() as f64) < self.target { out.fill(0.0); return false; }
             self.primed = true;
         }
         let fill = self.cons.slots() as f64;
@@ -64,6 +66,7 @@ impl DriftReader {
             fr[1] = self.prev[1] + (self.next[1] - self.prev[1]) * t;
             self.pos += ratio;
         }
+        true
     }
 }
 

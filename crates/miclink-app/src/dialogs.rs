@@ -1,10 +1,11 @@
 //! Floating UI: menus (create channel / output / add app), the channel editor and Settings.
 //! Dialogs are opaque (own colour, border, dimmed backdrop) and animate in; effects get one hue each.
-use crate::theme::{appear, caption, ease, fx_color, toggle, glyph_at, glyph_button, icon_tile, lerp_color, level_bar, p, paint_texture, param_slider, reset_appear, spinner, tile_hue, Glyph, Pal};
+use crate::theme::{appear, caption, ease, fx_color, toggle, glyph_at, glyph_button, lerp_color, level_bar, p, paint_texture, param_row, param_slider, reset_appear, tile_hue, Glyph, Pal};
 use crate::{kind_of, App, Pending, Popup, Target};
 use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureId, Vec2};
 use miclink_core::autostart;
 use miclink_core::config::{AppRef, BandCfg, BandKind, FxCfg, SourceKind};
+use miclink_core::plugin::Format;
 use miclink_core::EngineHandle;
 
 fn is_virtual(name: &str) -> bool { name.contains("MicLink") || name.contains("Virtual Audio") }
@@ -68,6 +69,26 @@ pub fn draw(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     draw_editor(app, ctx, pend);
     draw_popups(app, ctx, pend);
     draw_settings(app, ctx, pend);
+    draw_error(app, ctx);
+}
+
+/// Problems appear at the bottom, above everything else (a dialog may be open), until dismissed.
+fn draw_error(app: &mut App, ctx: &egui::Context) {
+    let id = egui::Id::new("error_toast");
+    let Some(e) = app.error.clone() else { reset_appear(ctx, id); return };
+    let c = pal_of(ctx);
+    let t = appear(ctx, id, 0.2);
+    let w = (ctx.content_rect().width() - 80.0).min(560.0);
+    egui::Area::new(egui::Id::new("error_toast_area")).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, [0.0, -20.0 + (1.0 - t) * 12.0]).show(ctx, |ui| {
+        ui.set_opacity(t);
+        egui::Frame::new().fill(c.elevated).stroke(Stroke::new(1.0, c.danger)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+            ui.set_width(w);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(w - 40.0, 28.0), Layout::left_to_right(Align::Center), |ui| { ui.set_min_width(w - 40.0); ui.add(egui::Label::new(RichText::new(e).size(13.0).color(c.text)).wrap()); });
+                if glyph_button(ui, Glyph::Close, None, "Dismiss").clicked() { app.error = None; }
+            });
+        });
+    });
 }
 
 fn app_icons(app: &mut App, ctx: &egui::Context, list: &[miclink_core::policy::AppInfo]) -> Vec<Option<TextureId>> {
@@ -133,7 +154,8 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 pend.router_dirty = true; pend.live = true; close = true;
             }
         }),
-        Popup::AddEffect(pos) => popup_area(ctx, "popup_effect", pos, 380.0, true, |ui| {
+        // above its button, or below it when there is more room there
+        Popup::AddEffect(pos) => { let above = pos.y > ctx.content_rect().center().y; popup_area(ctx, "popup_effect", if above { pos } else { pos + Vec2::new(0.0, 52.0) }, 380.0, above, |ui| {
             search_box(ui, &mut app.app_query);
             let q = app.app_query.clone();
             let dark = ctx.theme() == egui::Theme::Dark;
@@ -149,14 +171,18 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 for (k, n, cfg) in shown {
                     if fx_row(ui, fx_color(k, dark), n, fx_hint(k)).clicked() { pend.add_effect = Some(cfg); close = true; }
                 }
-                let plugins: Vec<_> = app.plugins.iter().filter(|pl| matches(&q, &pl.name)).collect();
-                if !plugins.is_empty() { section(ui, "VST3 plugins"); }
-                for pl in plugins {
-                    if fx_row(ui, fx_color("vst", dark), &pl.name, "").clicked() { pend.add_effect = Some(FxCfg::Vst3 { path: pl.path.to_string_lossy().into_owned(), state: None }); close = true; }
+                for (format, title) in [(Format::Vst3, "VST3 plugins"), (Format::Vst2, "VST2 plugins")] {
+                    let list: Vec<_> = app.plugins.plugins.iter().filter(|pl| pl.format == format && matches(&q, &pl.name)).collect();
+                    if !list.is_empty() { section(ui, title); }
+                    for pl in list {
+                        if fx_row(ui, fx_color("vst", dark), &pl.name, "").on_hover_text(pl.path.to_string_lossy()).clicked() { pend.add_effect = Some(FxCfg::plugin(format, pl.path.to_string_lossy().into_owned())); close = true; }
+                    }
                 }
-                if app.plugins.is_empty() { caption(ui, "No VST3 plugins found in Common Files/VST3"); }
+                ui.add_space(6.0);
+                if menu_row(ui, None, Glyph::Folder, "Add a VST2 folder", None).on_hover_text("VST3 plugins are found by themselves. VST2 plugins can be in any folder.").clicked() { pend.pick_folder = true; }
+                if app.plugins.skipped_32bit > 0 { caption(ui, format!("{} 32-bit plugins cannot be used: MicLink is 64-bit.", app.plugins.skipped_32bit)); }
             });
-        }),
+        }) }
     };
     let clicked_away = ctx.input(|i| i.pointer.primary_clicked()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !rect.contains(p));
     if close || clicked_away || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -252,27 +278,13 @@ fn tabs(ui: &mut egui::Ui, current: &mut usize, labels: &[&str]) {
 
 fn card_frame(c: &Pal) -> egui::Frame { egui::Frame::new().fill(c.card).stroke(Stroke::new(1.0, c.tile_border)).corner_radius(14.0).inner_margin(egui::Margin::symmetric(12, 10)) }
 
-/// Colour chip button used to add an effect.
-fn chip(ui: &mut egui::Ui, label: &str, col: Color32) -> egui::Response {
-    let c = p(ui);
-    let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), c.text);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 38.0, 30.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
-    ui.painter().rect_filled(rect, 15.0, lerp_color(c.card, c.tile_hover, hv));
-    ui.painter().rect_stroke(rect, 15.0, Stroke::new(1.0, col.gamma_multiply(0.35 + 0.45 * hv)), egui::StrokeKind::Inside);
-    ui.painter().circle_filled(rect.left_center() + Vec2::new(14.0, 0.0), 4.0, col);
-    ui.painter().text(rect.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), c.text);
-    resp
-}
-
 fn fx_kind(e: &FxCfg) -> (&'static str, String) {
     match e {
         FxCfg::Gain { .. } => ("gain", "Gain".into()),
         FxCfg::Eq { .. } => ("eq", "Equalizer".into()),
         FxCfg::Gate { .. } => ("gate", "Noise gate".into()),
         FxCfg::Compressor { .. } => ("comp", "Compressor".into()),
-        FxCfg::Vst3 { path, .. } => ("vst", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned()),
+        FxCfg::Vst3 { path, .. } | FxCfg::Vst2 { path, .. } => ("vst", std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned()),
     }
 }
 
@@ -349,7 +361,8 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                     if let Some(h) = engine { let _ = h.fx_set_enabled(kind, id, i, on); }
                     pend.live = true;
                 }
-                glyph_at(&child, hr.right_center() - Vec2::new(116.0, 0.0), if open { Glyph::ChevronUp } else { Glyph::Chevron }, c.muted);
+                if fx[i].as_plugin().is_some() && glyph_button(&mut child, Glyph::Window, None, "Open the plugin's window").clicked() { pend.plugin_window = Some((t, i)); }
+                glyph_at(&child, hr.right_center() - Vec2::new(142.0, 0.0), if open { Glyph::ChevronUp } else { Glyph::Chevron }, c.muted);
                 if open {
                     ui.add_space(6.0);
                     ui.scope(|ui| {
@@ -386,7 +399,12 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                                 if let Some(bi) = rm_band { bands.remove(bi); ch = true; }
                                 if ui.button("Add band").clicked() { bands.push(BandCfg { kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }); ch = true; }
                             }
-                            FxCfg::Vst3 { .. } => { vst3_params(ui, engine, kind, id, i, col); }
+                            FxCfg::Vst3 { .. } | FxCfg::Vst2 { .. } => {
+                                let b = ui.add_sized([ui.available_width(), 36.0], egui::Button::new("      Open the plugin's window"));
+                                glyph_at(ui, b.rect.center() - Vec2::new(92.0, 0.0), Glyph::Window, col);
+                                if b.clicked() { pend.plugin_window = Some((t, i)); }
+                                if let Some(h) = engine.and_then(|h| h.fx_plugin(kind, id, i, &fx[i].as_plugin()?.1)) { plugin_params(ui, &h, &(kind, id.to_string(), i), col, pend); }
+                            }
                         }
                     });
                 }
@@ -400,6 +418,7 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
         if i < fx_on.len() { fx_on.remove(i); }
         expanded.retain(|(sid, _)| sid != id);
         if let Some(h) = engine { let _ = h.fx_remove(kind, id, i); }
+        pend.fx_removed = Some((kind, id.to_string()));
         pend.live = true;
     }
     ui.add_space(6.0);
@@ -431,7 +450,6 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let apps_list: Vec<AppRef> = match t { Target::Channel(i) => app.cfg.channels[i].apps.clone(), _ => vec![] };
     let icon_ids: Vec<Option<TextureId>> = apps_list.iter().map(|a| a.path.clone().and_then(|p| app.icon(ctx, &p))).collect();
     let running: Vec<String> = app.apps_active.iter().chain(app.apps_running.iter()).map(|a| a.exe.clone()).collect();
-    let pending_strip = match t { Target::Channel(i) => app.cfg.channels[i].pending, Target::Mix(i) | Target::Cell(_, i) => app.cfg.mixes[i].pending };
 
     let mut close = scrim.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none();
     let mut remove = false;
@@ -466,7 +484,6 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                     Some(tex) => paint_texture(ui.painter(), tex, tile_r),
                     None => { ui.painter().rect_filled(tile_r, 34.0, hue); crate::theme::glyph_scaled(ui, tile_r.center(), glyph, ink.gamma_multiply(0.6), 4.2); }
                 }
-                if pending_strip { spinner(ui, tile_r.right_top() + Vec2::new(10.0, -2.0), 8.0, c.text); }
                 ui.add_space(22.0);
                 // live level, right under the identity
                 ui.horizontal(|ui| {
@@ -494,21 +511,13 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 egui::ScrollArea::vertical().id_salt(("editor_scroll", *edit_tab)).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
                     if *edit_tab == 1 {
                         let (id, fx, fx_on) = match t { Target::Channel(i) => { let c0 = &mut cfg.channels[i]; (c0.id.clone(), &mut c0.fx, &mut c0.fx_on) } Target::Mix(i) | Target::Cell(_, i) => { let m0 = &mut cfg.mixes[i]; (m0.id.clone(), &mut m0.fx, &mut m0.fx_on) } };
-                        add_fx_at = fx_tab(ui, fx, fx_on, engine.as_ref(), t, &id, fx_expanded, dark, pend, &mut err);
+                        add_fx_at = fx_tab(ui, fx, fx_on, engine.as_deref(), t, &id, fx_expanded, dark, pend, &mut err);
                         return;
                     }
                     match t {
                         Target::Channel(i) if is_category => {
-                            if pending_strip {
-                                card_frame(&c).show(ui, |ui| ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                    spinner(ui, r.center(), 8.0, c.accent);
-                                    ui.label("Creating the virtual cable… you can add apps meanwhile.");
-                                }));
-                                ui.add_space(6.0);
-                            }
                             let ch = &mut cfg.channels[i];
-                            if ch.apps.is_empty() && !pending_strip { caption(ui, "No apps yet. Add apps and their sound plays in this channel."); }
+                            if ch.apps.is_empty() { caption(ui, "No apps yet. Add apps and their sound plays in this channel."); }
                             let mut rm = None;
                             for (ai, a) in ch.apps.iter().enumerate() {
                                 let alive = running.contains(&a.exe);
@@ -547,11 +556,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                             if let Some(cb) = &m.cable {
                                 caption(ui, format!("Virtual output. Apps such as OBS or Discord can record from \"Microphone ({})\".", cb.name));
                             } else if m.pending {
-                                card_frame(&c).show(ui, |ui| ui.horizontal(|ui| {
-                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                    spinner(ui, r.center(), 8.0, c.accent);
-                                    ui.label("Creating the virtual cable…");
-                                }));
+                                caption(ui, "Virtual output. Apps such as OBS or Discord can record from it.");
                             } else {
                                 caption(ui, "Plays on");
                                 if out_combo(ui, "edit_out", &mut m.device, out_names) { pend.structural = true; }
@@ -606,7 +611,7 @@ fn draw_cell_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending, ci: 
         ui.add_space(14.0);
         egui::ScrollArea::vertical().id_salt(("cell_scroll", ci, mi)).auto_shrink([false, false]).show(ui, |ui| {
             if let Some(r) = cfg.routes.iter_mut().find(|r| r.channel == cid && r.mix == mid) {
-                add_fx_at = fx_tab(ui, &mut r.fx, &mut r.fx_on, engine.as_ref(), t, &id, fx_expanded, dark, pend, &mut err);
+                add_fx_at = fx_tab(ui, &mut r.fx, &mut r.fx_on, engine.as_deref(), t, &id, fx_expanded, dark, pend, &mut err);
             }
         });
     });
@@ -615,32 +620,44 @@ fn draw_cell_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending, ci: 
     if close { app.edit_open = None; pend.live = true; reset_appear(ctx, anim_id); }
 }
 
-/// Generic controls for a VST3 plugin: one slider per parameter (the plugin's own window is not hosted:
-/// opening it corrupts memory in some plugins and took the whole app down).
-fn vst3_params(ui: &mut egui::Ui, engine: Option<&EngineHandle>, kind: miclink_core::engine::StripKind, id: &str, idx: usize, col: Color32) {
-    let Some(pl) = engine.and_then(|h| h.fx_plugin(kind, id, idx)) else { caption(ui, "The plugin is not running (its device is unavailable)."); return };
-    let key = egui::Id::new(("vst3params", id, idx));
-    let now = ui.input(|i| i.time);
-    let (mut rows, stamp): (Vec<(u32, String, f32)>, f64) = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
-    // read the list from the plugin now and then (never blocking the audio thread for long)
-    if rows.is_empty() || now - stamp > 1.5 {
-        if let Ok(g) = pl.try_lock() {
-            if let Ok(list) = g.get_parameters() {
-                rows = list.iter().filter(|p| { let n = p.name.to_lowercase(); !n.contains("visible") && !n.contains("tutorial") }).take(80).map(|p| (p.id, p.name.clone(), p.value as f32)).collect();
-            }
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(key, (rows.clone(), now)));
+/// "Band 1 Filter Gain" -> ("Band 1", "Filter Gain"): plugins number their sections this way.
+fn split_group(name: &str) -> (&str, &str) {
+    let mut end = 0;
+    for w in name.split_inclusive(' ').take(3) {
+        end += w.len();
+        if w.trim().parse::<u32>().is_ok() && end < name.len() && end > w.len() { return (name[..end].trim(), name[end..].trim()); }
     }
-    if rows.is_empty() { caption(ui, "This plugin exposes no parameters."); return; }
-    caption(ui, format!("{} parameters", rows.len()));
-    egui::ScrollArea::vertical().id_salt(("vst3scroll", id, idx)).max_height(300.0).show(ui, |ui| {
-        let mut changed: Option<(u32, f32)> = None;
-        for (pid, name, v) in rows.iter_mut() {
-            if param_slider(ui, name, v, 0.0, 1.0, "", col, false) { changed = Some((*pid, *v)); }
-        }
-        if let Some((pid, v)) = changed {
-            if let Ok(mut g) = pl.lock() { let _ = g.update_parameters(|u| { u.set(pid, v as f64); Ok(()) }); }
-            ui.ctx().data_mut(|d| d.insert_temp(key, (rows.clone(), now)));
-        }
-    });
+    ("", name)
+}
+
+/// MicLink's own controls for a plugin: one row per parameter, with the value as the plugin itself words it.
+fn plugin_params(ui: &mut egui::Ui, h: &miclink_core::plugin::Handle, key: &crate::FxKey, col: Color32, pend: &mut Pending) {
+    let params = h.params();
+    if params.is_empty() { caption(ui, "This plugin has no adjustable parameters here. Use its window."); return; }
+    let qid = egui::Id::new(("plugin_filter", &key.1, key.2));
+    let mut q: String = ui.data(|d| d.get_temp(qid)).unwrap_or_default();
+    if params.len() > 12 {
+        if ui.add(egui::TextEdit::singleline(&mut q).hint_text(format!("Search {} parameters", params.len())).desired_width(f32::INFINITY)).changed() { ui.data_mut(|d| d.insert_temp(qid, q.clone())); }
+    }
+    let shown: Vec<_> = params.iter().filter(|x| matches(&q, &x.name)).take(300).collect();
+    if shown.is_empty() { caption(ui, "Nothing matches"); }
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let mut group = "";
+    for x in shown {
+        let (g, label) = split_group(&x.name);
+        if g != group { group = g; ui.add_space(8.0); if !g.is_empty() { ui.label(RichText::new(g).size(13.0).strong()); } }
+        let mut v = x.value;
+        let changed = ui.push_id(x.id, |ui| {
+            if x.steps != 1 { return param_row(ui, label, &mut v, &x.text, col, x.steps); }
+            let c = p(ui);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), c.muted);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)));
+            let mut on = v > 0.5;
+            let ch = crate::theme::switch(&mut child, &mut on, col);
+            v = on as u8 as f32;
+            ch
+        }).inner;
+        if changed { h.set_param(x.id, v as f64); pend.plugin_param = Some((key.clone(), x.id, v)); }
+    }
 }
