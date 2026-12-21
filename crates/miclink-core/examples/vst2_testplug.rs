@@ -24,7 +24,8 @@ impl PluginParameters for Shared {
 struct Plug(Arc<Shared>);
 impl Plugin for Plug {
     fn new(host: HostCallback) -> Self {
-        unsafe extern "system" fn crash(_: HWND, _: u32, _: usize, _: u32) { std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u32, 1) }
+        // abort, not a bad pointer: Windows swallows exceptions thrown inside timer callbacks
+        unsafe extern "system" fn crash(_: HWND, _: u32, _: usize, _: u32) { std::process::abort() }
         // what some real plugins do at load time (see `a_plugin_timer_is_never_served`)
         if std::env::var_os("MICLINK_TEST_TIMER").is_some() { unsafe { SetTimer(None, 0, 10, Some(crash)); } }
         Plug(Arc::new(Shared { gain: AtomicU32::new(0.5f32.to_bits()), host }))
