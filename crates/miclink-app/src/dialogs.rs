@@ -1,6 +1,6 @@
 //! Floating UI: menus (create channel / output / add app), the channel editor and Settings.
 //! Dialogs are opaque (own colour, border, dimmed backdrop) and animate in; effects get one hue each.
-use crate::theme::{appear, caption, ease, fx_color, toggle, glyph_at, glyph_button, lerp_color, level_bar, p, paint_texture, param_row, param_slider, reveal, tile_hue, unfold, Glyph, Pal};
+use crate::theme::{appear, caption, ease, fx_color, toggle, glyph_at, glyph_button, lerp_color, p, paint_texture, param_row, param_slider, reveal, tile_hue, unfold, Glyph, Pal};
 use crate::{kind_of, App, Pending, Popup, Target};
 use eframe::egui::{self, Align, Align2, Color32, Layout, Pos2, Rect, RichText, Sense, Stroke, TextureId, Vec2};
 use miclink_core::autostart;
@@ -470,7 +470,6 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
         resp
     }).inner;
 
-    let strip_level = match t { Target::Channel(i) => *app.peaks.get(&format!("channel:{}", app.cfg.channels[i].id)).unwrap_or(&-90.0), Target::Mix(i) | Target::Cell(_, i) => *app.peaks.get(&format!("mix:{}", app.cfg.mixes[i].id)).unwrap_or(&-90.0) };
     let apps_list: Vec<AppRef> = match t { Target::Channel(i) => app.cfg.channels[i].apps.clone(), _ => vec![] };
     let icon_ids: Vec<Option<TextureId>> = apps_list.iter().map(|a| a.path.clone().and_then(|p| app.icon(ctx, &p))).collect();
     let running: Vec<String> = app.apps_active.iter().chain(app.apps_running.iter()).map(|a| a.exe.clone()).collect();
@@ -509,13 +508,6 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                     None => { ui.painter().rect_filled(tile_r, 34.0, hue); crate::theme::glyph_scaled(ui, tile_r.center(), glyph, ink.gamma_multiply(0.6), 4.2); }
                 }
                 ui.add_space(22.0);
-                // live level, right under the identity
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Level").size(12.0).color(c.muted));
-                    ui.add_space(6.0);
-                    level_bar(ui, strip_level, 176.0, 8.0);
-                    ui.label(RichText::new(if strip_level <= -89.0 { "-inf".to_string() } else { format!("{strip_level:.0} dB") }).size(12.0).monospace().color(c.muted));
-                });
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     let b = ui.add(egui::Button::new(RichText::new("     Remove").color(c.danger)).fill(c.danger_tile).min_size(Vec2::new(120.0, 34.0)));
                     glyph_at(ui, b.rect.left_center() + Vec2::new(20.0, 0.0), Glyph::Trash, c.danger);

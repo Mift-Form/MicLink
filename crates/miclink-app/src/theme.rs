@@ -18,7 +18,6 @@ pub struct Pal {
     pub elevated: Color32,
     pub card: Color32,
     pub ok: Color32,
-    pub warn: Color32,
     pub track: Color32,
     pub track_fill: Color32,
     pub thumb: Color32,
@@ -33,13 +32,13 @@ pub fn pal(dark: bool) -> Pal {
     let mut p = if dark {
         Pal { bg: rgb(0x23, 0x23, 0x23), sidebar: rgb(0x1C, 0x1C, 0x1C), tile: rgb(0x2D, 0x2D, 0x2D), tile_hover: rgb(0x36, 0x36, 0x36), tile_border: rgb(0x2D, 0x2D, 0x2D),
               text: rgb(0xF2, 0xF2, 0xF2), muted: rgb(0xA0, 0xA0, 0xA0), accent: rgb(0x7B, 0xA6, 0xFF),
-              danger: rgb(0xFF, 0x6B, 0x62), danger_tile: rgb(0x4A, 0x22, 0x22), elevated: rgb(0x1F, 0x1F, 0x1F), card: rgb(0x2B, 0x2B, 0x2B), ok: rgb(0x4C, 0xD0, 0x7A), warn: rgb(0xE3, 0xB3, 0x41),
+              danger: rgb(0xFF, 0x6B, 0x62), danger_tile: rgb(0x4A, 0x22, 0x22), elevated: rgb(0x1F, 0x1F, 0x1F), card: rgb(0x2B, 0x2B, 0x2B), ok: rgb(0x4C, 0xD0, 0x7A),
               track: rgb(0x45, 0x45, 0x45), track_fill: rgb(0x5E, 0x5E, 0x5E), thumb: rgb(0xB0, 0xB0, 0xB0),
               surface: rgb(0x2D, 0x2D, 0x2D), raised: rgb(0x38, 0x38, 0x38) }
     } else {
         Pal { bg: rgb(0xF3, 0xF3, 0xF3), sidebar: rgb(0xEA, 0xEA, 0xEA), tile: rgb(0xFF, 0xFF, 0xFF), tile_hover: rgb(0xF7, 0xF7, 0xF7), tile_border: rgb(0xE2, 0xE2, 0xE2),
               text: rgb(0x16, 0x16, 0x16), muted: rgb(0x5C, 0x5C, 0x5C), accent: rgb(0x2B, 0x5B, 0xD7),
-              danger: rgb(0xC4, 0x30, 0x2B), danger_tile: rgb(0xF9, 0xDD, 0xDA), elevated: rgb(0xFF, 0xFF, 0xFF), card: rgb(0xF2, 0xF2, 0xF2), ok: rgb(0x1B, 0x8A, 0x4C), warn: rgb(0xA8, 0x74, 0x0B),
+              danger: rgb(0xC4, 0x30, 0x2B), danger_tile: rgb(0xF9, 0xDD, 0xDA), elevated: rgb(0xFF, 0xFF, 0xFF), card: rgb(0xF2, 0xF2, 0xF2), ok: rgb(0x1B, 0x8A, 0x4C),
               track: rgb(0xD4, 0xD4, 0xD4), track_fill: rgb(0xA8, 0xA8, 0xA8), thumb: rgb(0x6A, 0x6A, 0x6A),
               surface: rgb(0xFF, 0xFF, 0xFF), raised: rgb(0xEE, 0xEE, 0xEE) }
     };
@@ -462,18 +461,6 @@ pub fn param_row(ui: &mut egui::Ui, label: &str, t: &mut f32, value: &str, color
     ui.painter().circle_filled(Pos2::new(tx, cy), 3.0, c.card);
     if resp.has_focus() { ui.painter().rect_stroke(rect, 6.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Outside); }
     changed
-}
-
-/// Horizontal level meter with a dB readout, flat colours.
-pub fn level_bar(ui: &mut egui::Ui, db: f32, width: f32, height: f32) {
-    let c = p(ui);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    ui.painter().rect_filled(rect, height / 2.0, c.track);
-    let f = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let col = if db > -3.0 { c.danger } else if db > -12.0 { c.warn } else { c.ok };
-    let mut r = rect;
-    r.set_width((rect.width() * f).max(if f > 0.0 { height } else { 0.0 }));
-    ui.painter().rect_filled(r, height / 2.0, col);
 }
 
 /// Draw a texture (app icon) filling `rect`.

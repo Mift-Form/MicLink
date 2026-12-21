@@ -1,46 +1,92 @@
-//! Keeps applications routed into their category channels. The Windows per-app output preference applies to
-//! processes that exist when it is set, so a background thread re-applies it as apps start (checked every ~1.5 s).
+//! Keeps applications routed into their category channels: their output in Windows' volume mixer is set to the
+//! category's cable. The preference applies to processes that exist when it is set, and other programs (another
+//! mixer such as Wave Link, or the user) can change it again, so a background thread checks every ~1.5 s.
+use crate::logfile;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct Applied {
+    exe: String,
+    device: String,
+    /// Windows reports the choice back for this process, so a later change can be noticed.
+    checkable: bool,
+}
 
 #[derive(Default)]
 struct State {
     /// executable name -> cpal id of the playback endpoint (cable) it must play on
     desired: HashMap<String, String>,
-    /// pid -> (exe, device) currently applied by us
-    applied: HashMap<u32, (String, String)>,
-    last_error: Option<String>,
+    /// pid -> what is currently applied by us
+    applied: HashMap<u32, Applied>,
+    /// executable -> recent times it was moved away from its cable
+    moved: HashMap<String, Vec<Instant>>,
+    warned: HashMap<String, Instant>,
+    errors: Vec<String>,
+    notices: Vec<String>,
 }
 
 pub struct Router { state: Arc<Mutex<State>>, stop: Arc<AtomicBool> }
+
+/// Times within a minute an app must be moved away before the user is told that something else is fighting for it.
+const FIGHT: usize = 3;
+
+fn on_device(pid: u32, device: &str) -> Option<bool> {
+    crate::policy::get_app_endpoint(pid, true).ok().map(|now| now.is_some_and(|n| n.eq_ignore_ascii_case(device)))
+}
 
 fn tick(state: &Mutex<State>) {
     let (desired, applied) = { let s = state.lock().unwrap(); (s.desired.clone(), s.applied.clone()) };
     let procs = crate::policy::process_map();
     let alive = |pid: u32| procs.values().any(|v| v.contains(&pid));
     let mut new_applied = applied.clone();
-    let mut err = None;
+    let (mut errors, mut routed, mut taken) = (vec![], HashMap::<&str, usize>::new(), vec![]);
     // release what is no longer wanted
-    for (pid, (exe, dev)) in &applied {
-        if desired.get(exe) != Some(dev) {
+    for (pid, a) in &applied {
+        if desired.get(&a.exe) != Some(&a.device) {
             if alive(*pid) { let _ = crate::policy::set_app_endpoint(*pid, None, true); }
             new_applied.remove(pid);
         } else if !alive(*pid) { new_applied.remove(pid); }
     }
     // route what is wanted
-    for (exe, dev) in &desired {
-        for pid in procs.get(exe).into_iter().flatten().take(32) {
-            if new_applied.get(pid).map(|(_, d)| d) == Some(dev) { continue; }
-            match crate::policy::set_app_endpoint(*pid, Some(dev), true) {
-                Ok(()) => { new_applied.insert(*pid, (exe.clone(), dev.clone())); }
-                Err(e) => err = Some(e.to_string()),
+    for (exe, device) in &desired {
+        for &pid in procs.get(exe).into_iter().flatten() {
+            let had = new_applied.get(&pid).filter(|a| a.device == *device).map(|a| a.checkable);
+            if let Some(checkable) = had {
+                if !checkable || on_device(pid, device) != Some(false) { continue; }
+                if !taken.contains(exe) { taken.push(exe.clone()); }
+            }
+            match crate::policy::set_app_endpoint(pid, Some(device), true) {
+                Ok(()) => {
+                    new_applied.insert(pid, Applied { exe: exe.clone(), device: device.clone(), checkable: on_device(pid, device) == Some(true) });
+                    if had.is_none() { *routed.entry(exe).or_default() += 1; }
+                }
+                Err(e) => errors.push(format!("cannot route {exe}: {e}")),
             }
         }
     }
+    for (exe, n) in routed { logfile::line(format!("routed {exe} ({n} processes) to its category's cable")); }
     let mut s = state.lock().unwrap();
     s.applied = new_applied;
-    s.last_error = err;
+    for exe in taken {
+        let times = s.moved.entry(exe.clone()).or_default();
+        times.retain(|t| t.elapsed() < Duration::from_secs(60));
+        times.push(Instant::now());
+        let n = times.len();
+        if n == 1 { logfile::line(format!("something else moved {exe} to another output: put back")); }
+        if n >= FIGHT && s.warned.get(&exe).is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+            let text = format!("Another program keeps moving {exe} to a different output (Elgato Wave Link?). Remove the app from that program, or close it.");
+            logfile::line(&text);
+            s.notices.push(text);
+            s.warned.insert(exe, Instant::now());
+        }
+    }
+    errors.sort();
+    errors.dedup();
+    for e in &errors { if !s.errors.contains(e) { logfile::line(e); } }
+    s.errors = errors;
 }
 
 impl Router {
@@ -49,7 +95,7 @@ impl Router {
         let stop = Arc::new(AtomicBool::new(false));
         let (st, sp) = (state.clone(), stop.clone());
         std::thread::Builder::new().name("miclink-router".into()).spawn(move || {
-            while !sp.load(Relaxed) { tick(&st); std::thread::sleep(std::time::Duration::from_millis(1500)); }
+            while !sp.load(Relaxed) { tick(&st); std::thread::sleep(Duration::from_millis(1500)); }
         }).ok();
         Router { state, stop }
     }
@@ -57,7 +103,10 @@ impl Router {
     /// Replace the wanted routing (exe name -> playback endpoint id). Empty = release everything.
     pub fn set_desired(&self, desired: HashMap<String, String>) { self.state.lock().unwrap().desired = desired; }
 
-    pub fn last_error(&self) -> Option<String> { self.state.lock().unwrap().last_error.clone() }
+    /// Things the user should know since the last call.
+    pub fn take_notices(&self) -> Vec<String> { std::mem::take(&mut self.state.lock().unwrap().notices) }
+
+    pub fn last_error(&self) -> Option<String> { self.state.lock().unwrap().errors.first().cloned() }
 
     /// Number of processes currently routed by us.
     pub fn routed_count(&self) -> usize { self.state.lock().unwrap().applied.len() }

@@ -816,7 +816,7 @@ impl eframe::App for App {
         self.poll_rebuild();
         if self.rebuild.is_none() && self.engine.as_ref().is_some_and(|h| h.device_lost()) { self.restart = true; self.retries = 0; }
         self.run_stress();
-        for n in plugin::take_notices() { self.error = Some(n); }
+        for n in plugin::take_notices().into_iter().chain(self.router.take_notices()) { self.error = Some(n); }
         if self.engine.is_some() && self.preview_add.is_some() { let fx = self.preview_add.take().unwrap(); self.add_effect_to_target(fx); }
         if self.loading.is_empty() && self.rebuild.is_none() && !self.restart && self.preview_add.is_none() { if let Some((t, i)) = self.window_when_ready.take() { self.open_plugin_window(t, i); } }
         // plugin settings changed by the user are saved shortly after
