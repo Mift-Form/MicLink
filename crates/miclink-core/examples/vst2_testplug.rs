@@ -25,7 +25,15 @@ struct Plug(Arc<Shared>);
 impl Plugin for Plug {
     fn new(host: HostCallback) -> Self { Plug(Arc::new(Shared { gain: AtomicU32::new(0.5f32.to_bits()), host })) }
     fn get_info(&self) -> Info { Info { name: "MicLink Test Gain".into(), unique_id: 77_001, inputs: 2, outputs: 2, parameters: 1, preset_chunks: true, ..Default::default() } }
-    fn process(&mut self, b: &mut AudioBuffer<f32>) { let g = self.0.get_parameter(0) * 2.0; for (i, o) in b.zip() { for (x, y) in i.iter().zip(o) { *y = x * g; } } }
+    fn process(&mut self, b: &mut AudioBuffer<f32>) {
+        let g = self.0.get_parameter(0) * 2.0;
+        for (i, o) in b.zip() {
+            // magic first samples make it misbehave the way real plugins do
+            if i.first() == Some(&1234.5) { unsafe { std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u32, 1) } }
+            if i.first() == Some(&4321.0) { loop { std::thread::sleep(std::time::Duration::from_secs(1)) } }
+            for (x, y) in i.iter().zip(o) { *y = x * g; }
+        }
+    }
     fn get_parameter_object(&mut self) -> Arc<dyn PluginParameters> { self.0.clone() }
     fn get_editor(&mut self) -> Option<Box<dyn vst::editor::Editor>> { Some(Box::new(Gui(self.0.clone(), None))) }
 }

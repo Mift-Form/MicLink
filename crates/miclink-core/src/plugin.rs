@@ -1,11 +1,12 @@
 //! Audio plugins (VST3 and VST2) behind one interface: an `Effect` for the audio chain plus a `Handle` the UI,
 //! the plugin's own window (see `plugin_window`) and state saving use while audio runs.
 use crate::dsp::Effect;
+use crate::plugin_proc::{self, Audio, Control, FromHost};
 use rtrb::Producer;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 pub const MAX_BLOCK: usize = 1024;
@@ -18,7 +19,7 @@ impl Format {
 }
 
 /// One automatable parameter. `value` is normalized (0..1); `text` is what the plugin itself displays for it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Param { pub id: u32, pub name: String, pub value: f32, pub text: String, /// 0 = continuous, 1 = on/off, n = n + 1 choices
     pub steps: i32 }
 
@@ -37,54 +38,73 @@ pub trait Backend: Send {
 
 pub fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
-/// A live plugin instance shared by the audio thread, the UI and its window.
+/// A live plugin, running in its own process (see `plugin_proc`), shared by the audio thread, the UI and its window.
 pub struct Plugin {
     pub name: String,
     pub format: Format,
     /// The file it was loaded from.
     pub path: String,
-    inner: Mutex<Box<dyn Backend>>,
-    /// Copy of the parameters, so drawing the UI never touches (or delays) the running plugin.
+    rate: f32,
+    /// Locked by the audio thread while it processes, and briefly to replace a process that died.
+    audio: Mutex<Option<Audio>>,
+    control: Mutex<Option<Control>>,
+    /// Copy of the parameters, so drawing the UI never asks (or waits for) the plugin.
     params: Mutex<Vec<Param>>,
+    /// Latest state known, to bring a restarted plugin back where it was.
+    state: Mutex<Option<Vec<u8>>>,
     /// Bumped on every change; compared with `saved` to know when the state must be saved again.
     rev: AtomicU64,
     saved: AtomicU64,
     /// While the plugin's window is open, its input audio is copied here so the window's meters move.
     tap: Mutex<Option<Producer<f32>>>,
+    crashes: Mutex<Vec<Instant>>,
 }
 pub type Handle = Arc<Plugin>;
 
+/// Crashes of one plugin within a minute after which it is no longer restarted.
+const GIVE_UP_AFTER: usize = 3;
+
+static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Things the user should know about plugins (crashes) since the last call.
+pub fn take_notices() -> Vec<String> { std::mem::take(&mut *lock(&NOTICES)) }
+
 impl Plugin {
     pub fn load(format: Format, path: &str, state: Option<&[u8]>, rate: f32) -> anyhow::Result<Handle> {
-        // A short-lived thread: plugins must not be created on the UI thread, which owns the app's OpenGL context
-        // and OLE state. No message pump here either: some plugins crash when their hidden windows are pumped.
-        let (p, s) = (path.to_string(), state.map(|x| x.to_vec()));
-        std::thread::Builder::new().name("plugin-load".into())
-            .spawn(move || Self::load_here(format, &p, s.as_deref(), rate))?
-            .join().map_err(|_| anyhow::anyhow!("the plugin failed while loading"))?
-    }
-
-    fn load_here(format: Format, path: &str, state: Option<&[u8]>, rate: f32) -> anyhow::Result<Handle> {
-        let mut b = open(format, path, rate)?;
-        if let Some(s) = state { if let Err(e) = b.load(s) { eprintln!("[miclink] plugin state restore failed: {e}"); } }
-        let params = b.params();
-        Ok(Arc::new(Plugin { name: b.name(), format, path: path.to_string(), inner: Mutex::new(b), params: Mutex::new(params), rev: 0.into(), saved: 0.into(), tap: Mutex::new(None) }))
+        let what = format.tag().to_uppercase();
+        anyhow::ensure!(Path::new(path).exists(), "cannot load {what} '{path}': file not found");
+        let s = plugin_proc::start(format, path, rate, state).map_err(|e| anyhow::anyhow!("cannot load {what} '{path}': {e:#}"))?;
+        let h = Arc::new(Plugin {
+            name: s.name, format, path: path.to_string(), rate, audio: Mutex::new(Some(s.audio)), control: Mutex::new(Some(s.control)),
+            params: Mutex::new(s.params), state: Mutex::new(state.map(<[u8]>::to_vec)), rev: 0.into(), saved: 0.into(), tap: Mutex::new(None), crashes: Mutex::new(vec![]),
+        });
+        listen(Arc::downgrade(&h), s.events);
+        Ok(h)
     }
 
     pub fn params(&self) -> Vec<Param> { lock(&self.params).clone() }
 
+    /// Not running: it crashed and is being restarted, or was given up on. Sound passes through.
+    pub fn is_down(&self) -> bool { lock(&self.control).is_none() }
+
+    /// Returns at once; the plugin's own wording of the value follows shortly.
     pub fn set_param(&self, id: u32, value: f64) {
         let value = value.clamp(0.0, 1.0);
-        let text = { let mut b = lock(&self.inner); b.set(id, value); b.text(id, value) };
-        if let Some(p) = lock(&self.params).iter_mut().find(|p| p.id == id) { p.value = value as f32; p.text = text; }
+        if let Some(p) = lock(&self.params).iter_mut().find(|p| p.id == id) { p.value = value as f32; }
+        if let Some(c) = lock(&self.control).as_ref() { c.set(id, value); }
         self.rev.fetch_add(1, Relaxed);
     }
 
-    pub fn save_state(&self) -> Option<Vec<u8>> { lock(&self.inner).save() }
+    /// `None` if the plugin does not answer within a second.
+    pub fn save_state(&self) -> Option<Vec<u8>> {
+        let answer = lock(&self.control).as_mut()?.save();
+        let s = answer.recv_timeout(Duration::from_secs(1)).ok()??;
+        *lock(&self.state) = Some(s.clone());
+        Some(s)
+    }
 
     pub fn load_state(&self, state: &[u8]) -> anyhow::Result<()> {
-        let params = { let mut b = lock(&self.inner); b.load(state)?; b.params() };
-        *lock(&self.params) = params;
+        *lock(&self.state) = Some(state.to_vec());
+        lock(&self.control).as_ref().ok_or_else(|| anyhow::anyhow!("{} is not running", self.name))?.restore(state);
         self.rev.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -99,6 +119,47 @@ impl Plugin {
     }
 
     pub fn set_tap(&self, p: Option<Producer<f32>>) { *lock(&self.tap) = p; }
+}
+
+/// Follow what the plugin's process reports; when it dies, start another.
+fn listen(plugin: Weak<Plugin>, events: plugin_proc::Events) {
+    let _ = std::thread::Builder::new().name("plugin-events".into()).spawn(move || {
+        while let Some(e) = events.next() {
+            let Some(p) = plugin.upgrade() else { return };
+            match e {
+                FromHost::Text { id, value, text } => {
+                    if let Some(x) = lock(&p.params).iter_mut().find(|x| x.id == id) { if x.value == value { x.text = text; } }
+                }
+                FromHost::Params { params } => *lock(&p.params) = params,
+                _ => {}
+            }
+        }
+        // the plugin is still wanted, so its process did not end on our request
+        if let Some(p) = plugin.upgrade() { restart(p); }
+    });
+}
+
+fn restart(p: Handle) {
+    *lock(&p.control) = None;
+    let old = lock(&p.audio).take();
+    drop(old);
+    let n = { let mut c = lock(&p.crashes); c.retain(|t| t.elapsed() < Duration::from_secs(60)); c.push(Instant::now()); c.len() };
+    let name = &p.name;
+    if n > GIVE_UP_AFTER {
+        lock(&NOTICES).push(format!("{name} keeps crashing and was switched off. Sound passes through without it."));
+        return;
+    }
+    let state = lock(&p.state).clone();
+    match plugin_proc::start(p.format, &p.path, p.rate, state.as_deref()) {
+        Ok(s) => {
+            *lock(&p.params) = s.params;
+            *lock(&p.control) = Some(s.control);
+            *lock(&p.audio) = Some(s.audio);
+            listen(Arc::downgrade(&p), s.events);
+            lock(&NOTICES).push(format!("{name} crashed and was restarted."));
+        }
+        Err(e) => lock(&NOTICES).push(format!("{name} crashed and could not be restarted: {e:#}")),
+    }
 }
 
 /// Create a plugin on the calling thread.
@@ -119,30 +180,12 @@ impl Effect for PluginFx {
         if let Ok(mut t) = self.0.tap.try_lock() {
             if let Some(p) = t.as_mut() { if let Ok(chunk) = p.write_chunk_uninit(buf.len()) { chunk.fill_from_iter(buf.iter().copied()); } }
         }
-        // The UI holds the plugin for microseconds at a time (setting a parameter). Waiting that long is inaudible;
-        // skipping the block, i.e. a burst of unprocessed sound, is not. Give up after 1.5 ms so audio never stalls.
-        let mut t0 = None;
-        let mut b = loop {
-            if let Ok(g) = self.0.inner.try_lock() { break g; }
-            if t0.get_or_insert_with(Instant::now).elapsed() > Duration::from_micros(1500) { return; }
-            std::hint::spin_loop();
-        };
-        b.process(buf);
+        // only contended while a dead process is being replaced: pass the sound through
+        if let Ok(mut a) = self.0.audio.try_lock() { if let Some(a) = a.as_mut() { a.process(buf, self.0.rate); } }
     }
 
     fn plugin(&self) -> Option<Handle> { Some(self.0.clone()) }
 }
-
-// ---------------------------------------------------------------- plugins that are not safe to load (yet)
-
-static BLOCKED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-/// A blocked plugin is never loaded into this process (it is being checked in a helper process, or crashed there).
-pub fn set_blocked(path: &str, on: bool) {
-    let mut b = lock(&BLOCKED);
-    let set = b.get_or_insert_with(HashSet::new);
-    if on { set.insert(path.to_lowercase()); } else { set.remove(&path.to_lowercase()); }
-}
-pub fn is_blocked(path: &str) -> bool { lock(&BLOCKED).as_ref().is_some_and(|s| s.contains(&path.to_lowercase())) }
 
 // ---------------------------------------------------------------- finding installed plugins
 

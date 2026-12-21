@@ -2,7 +2,8 @@
 //! plus an optional monitor ("listening to <mix> on <device>").
 //!
 //! Each device runs on its own WASAPI clock. A channel's callback pushes processed stereo audio into one
-//! lock-free ring per route; the mix callback pulls through a `DriftReader` (adaptive resampler).
+//! lock-free ring per route; the mix callback pulls through a `DriftReader` (adaptive resampler). Plugins run in
+//! processes of their own, which the callbacks wait on for at most part of a block.
 //! Faders/mutes are atomics. FX chains live behind a `Mutex` that the audio thread only ever `try_lock`s, so
 //! effects can be added/removed/replaced while audio runs. Whoever else takes it holds it only for an instant
 //! (plugins are loaded and their state is saved outside it), because a contended block passes dry.
@@ -372,7 +373,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                     buf[i * 2] = l;
                     buf[i * 2 + 1] = r;
                 }
-                if let Ok(mut chain) = strip.chain.try_lock() { for e in chain.iter_mut() { e.process(buf); } }
+                run_chain(&strip.chain, buf);
                 let target = if strip.muted.load(Relaxed) { 0.0 } else { strip.volume.get() };
                 apply_ramp(buf, &mut gain_prev, target);
                 strip.peak.max(peak_of(buf));
@@ -415,11 +416,11 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                     let t = &mut tmp[..frames * 2];
                     if !rd.read(t) { continue; } // still filling up after being off: nothing to mix yet
                     if rd.underruns > *last_ur { strip.dropped.fetch_add(rd.underruns - *last_ur, Relaxed); *last_ur = rd.underruns; }
-                    if let Ok(mut ch) = route.chain.try_lock() { for e in ch.iter_mut() { e.process(t); } } // effects on this crosspoint only
+                    run_chain(&route.chain, t); // effects on this crosspoint only
                     apply_ramp(t, &mut route_gain_prev[k], target);
                     for (d, s) in mix.iter_mut().zip(t.iter()) { *d += *s; }
                 }
-                if let Ok(mut chain) = strip.chain.try_lock() { for e in chain.iter_mut() { e.process(mix); } }
+                run_chain(&strip.chain, mix);
                 let target = if strip.muted.load(Relaxed) { 0.0 } else { strip.volume.get() };
                 apply_ramp(mix, &mut gain_prev, target);
                 for s in mix.iter_mut() { *s = s.clamp(-1.0, 1.0); }
@@ -476,6 +477,18 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
     // Start outputs first so they are ready to pull when inputs begin to push.
     for s in streams.iter().rev() { if let Err(e) = s.play() { failures.push(format!("cannot start a stream: {e}")); } }
     Ok((streams, failures))
+}
+
+/// Run a strip's effects. Others hold the chain for microseconds (adding, switching, looking a plugin up): waiting
+/// that long is inaudible, passing a block unprocessed is not. Gives up after 1.5 ms so audio never stalls.
+fn run_chain(chain: &Mutex<Vec<Box<dyn Effect>>>, buf: &mut [f32]) {
+    let mut waiting = None;
+    let mut chain = loop {
+        if let Ok(g) = chain.try_lock() { break g; }
+        if waiting.get_or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_micros(1500) { return; }
+        std::hint::spin_loop();
+    };
+    for e in chain.iter_mut() { e.process(buf); }
 }
 
 /// Push a whole block or nothing.

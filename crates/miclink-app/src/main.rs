@@ -645,17 +645,14 @@ impl App {
     fn add_effect_to_target(&mut self, fx: FxCfg) {
         let Some(t) = self.edit_open else { return };
         let Some((kind, id)) = self.target_id(t) else { return };
-        if let Some((format, path, _)) = fx.as_plugin() {
+        if let Some((_, path, _)) = fx.as_plugin() {
             self.next_token += 1;
             let (token, path, cfg, tx, ctx) = (self.next_token, path.to_string(), fx.clone(), self.jobs_tx.clone(), self.ctx.clone());
             let rate = self.engine.as_ref().and_then(|h| h.fx_reserve(kind, &id, token).ok()).unwrap_or(48000);
-            // already in use here, so it is known to load
-            let known = self.cfg.channels.iter().flat_map(|c| &c.fx).chain(self.cfg.mixes.iter().flat_map(|m| &m.fx)).chain(self.cfg.routes.iter().flat_map(|r| &r.fx)).any(|f| f.as_plugin().is_some_and(|p| p.1 == path)) && !plugin::is_blocked(&path);
-            // otherwise no engine rebuild may load it before the check has passed
-            if !known { plugin::set_blocked(&path, true); }
             self.loading.push((token, kind, id.clone(), path.clone()));
             std::thread::spawn(move || {
-                let fx = if known { Ok(()) } else { plugin_window::check(format, &path) }.and_then(|_| { plugin::set_blocked(&path, false); build_effect(&cfg, rate as f32) }).map_err(|e| format!("{e:#}"));
+                // loading happens in the plugin's own process, so one that crashes only reports an error
+                let fx = build_effect(&cfg, rate as f32).map_err(|e| format!("{e:#}"));
                 let _ = tx.send(JobDone::Plugin { token, path, fx });
                 ctx.request_repaint();
             });
@@ -679,7 +676,7 @@ impl App {
                 if !done && self.fx_at(kind, &id).is_some_and(|l| l.iter().any(|f| f.as_plugin().is_some_and(|p| p.1 == path))) && self.engine.is_some() { self.restart = true; }
             }
             Err(e) => {
-                // stays blocked, so nothing loads it again; take its card away
+                // take its card away
                 let list = match kind {
                     StripKind::Channel => self.cfg.channels.iter_mut().find(|c| c.id == id).map(|c| (&mut c.fx, &mut c.fx_on)),
                     StripKind::Mix => self.cfg.mixes.iter_mut().find(|m| m.id == id).map(|m| (&mut m.fx, &mut m.fx_on)),
@@ -799,6 +796,7 @@ impl eframe::App for App {
         self.poll_rebuild();
         if self.rebuild.is_none() && self.engine.as_ref().is_some_and(|h| h.device_lost()) { self.restart = true; self.retries = 0; }
         self.run_stress();
+        for n in plugin::take_notices() { self.error = Some(n); }
         if self.engine.is_some() && self.preview_add.is_some() { let fx = self.preview_add.take().unwrap(); self.add_effect_to_target(fx); }
         if self.loading.is_empty() && self.rebuild.is_none() && !self.restart && self.preview_add.is_none() { if let Some((t, i)) = self.window_when_ready.take() { self.open_plugin_window(t, i); } }
         // plugin settings changed by the user are saved shortly after

@@ -355,7 +355,7 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
     if fx.is_empty() { caption(ui, "No effects yet. Add one to shape this sound."); }
     for i in 0..fx.len() {
         let (k, mut name) = fx_kind(&fx[i]);
-        let plugin = fx[i].as_plugin().and_then(|f| engine?.fx_plugin(kind, id, i, f.1));
+        let plugin = fx[i].as_plugin().and_then(|f| engine?.fx_plugin(kind, id, i, f.1)).filter(|h| !h.is_down());
         if let Some(h) = &plugin { if !h.name.is_empty() { name = h.name.clone(); } }
         let loading = pend.loading_or_rebuilding;
         let col = fx_color(k, dark);

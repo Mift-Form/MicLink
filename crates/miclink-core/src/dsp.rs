@@ -34,7 +34,6 @@ pub fn build_effect(cfg: &FxCfg, sample_rate: f32) -> anyhow::Result<Box<dyn Eff
         }
         FxCfg::Vst3 { .. } | FxCfg::Vst2 { .. } => {
             let (format, path, state) = cfg.as_plugin().unwrap();
-            anyhow::ensure!(!crate::plugin::is_blocked(path), "'{path}' is not safe to load");
             let state = state.as_ref().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
             Box::new(PluginFx(Plugin::load(format, path, state.as_deref(), sample_rate)?))
         }

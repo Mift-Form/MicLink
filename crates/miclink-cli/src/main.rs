@@ -35,6 +35,8 @@ enum Cmd {
 }
 
 fn main() -> anyhow::Result<()> {
+    // the engine starts this program again to run each plugin
+    if miclink_core::plugin_window::run_if_helper() { return Ok(()); }
     let cli = Cli::parse();
     let path = cli.config.clone().unwrap_or_else(Config::default_path);
     match cli.cmd {
