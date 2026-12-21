@@ -58,6 +58,17 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
 
+      # installed copies only accept signed updates; the key is given to the signing step alone
+      - name: Build the signing tool
+        run: cargo build --release -p miclink-core --example sign_release
+
+      - name: Sign the update
+        shell: pwsh
+        run: ./target/release/examples/sign_release.exe sign $env:VERSION "installer/output/MicLink-portable-$($env:VERSION)-x64.zip"
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          MICLINK_SIGNING_KEY: ${{ secrets.MICLINK_SIGNING_KEY }}
+
       - name: Checksums
         shell: pwsh
         run: |
@@ -69,7 +80,7 @@ jobs:
         shell: pwsh
         run: |
           $v = $env:VERSION
-          gh release create "v$v" installer/output/MicLink-Setup-$v.exe installer/output/MicLink-portable-$v-x64.zip installer/output/SHA256SUMS.txt `
+          gh release create "v$v" installer/output/MicLink-Setup-$v.exe installer/output/MicLink-portable-$v-x64.zip installer/output/MicLink-portable-$v-x64.zip.sig installer/output/SHA256SUMS.txt `
             --title "MicLink $v" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

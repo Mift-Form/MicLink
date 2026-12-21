@@ -7,6 +7,7 @@ edition.workspace = true
 anyhow = "1.0.105"
 base64 = "0.23.1"
 cpal = "0.18"
+ed25519-dalek = "2"
 hex = "0.4.3"
 rtrb = "0.4"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -24,6 +25,7 @@ base64 = "0.23.1"
 tempfile = "3.27.0"
 vst3-host = "0.12.0"
 vst = "0.4.0"
+getrandom = "0.3"
 
 # A tiny VST2 plugin written with an independent implementation of the VST2 interface: checks our host against it.
 [[example]]
