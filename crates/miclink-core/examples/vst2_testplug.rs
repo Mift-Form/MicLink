@@ -23,7 +23,12 @@ impl PluginParameters for Shared {
 }
 struct Plug(Arc<Shared>);
 impl Plugin for Plug {
-    fn new(host: HostCallback) -> Self { Plug(Arc::new(Shared { gain: AtomicU32::new(0.5f32.to_bits()), host })) }
+    fn new(host: HostCallback) -> Self {
+        unsafe extern "system" fn crash(_: HWND, _: u32, _: usize, _: u32) { std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u32, 1) }
+        // what some real plugins do at load time (see `a_plugin_timer_is_never_served`)
+        if std::env::var_os("MICLINK_TEST_TIMER").is_some() { unsafe { SetTimer(None, 0, 10, Some(crash)); } }
+        Plug(Arc::new(Shared { gain: AtomicU32::new(0.5f32.to_bits()), host }))
+    }
     fn get_info(&self) -> Info { Info { name: "MicLink Test Gain".into(), unique_id: 77_001, inputs: 2, outputs: 2, parameters: 1, preset_chunks: true, ..Default::default() } }
     fn process(&mut self, b: &mut AudioBuffer<f32>) {
         let g = self.0.get_parameter(0) * 2.0;

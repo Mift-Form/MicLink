@@ -234,7 +234,6 @@ pub(crate) fn host_main() {
         use windows::Win32::System::Diagnostics::Debug::*;
         // a crash must end the process at once, not wait behind an error dialog
         let _ = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-        let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     let (tx, rx) = mpsc::channel::<ToHost>();
     std::thread::spawn(move || {
@@ -245,10 +244,15 @@ pub(crate) fn host_main() {
         crate::plugin_window::exit_now();
     });
     let Ok(ToHost::Load { format, rate, path, shm, state }) = rx.recv() else { return };
+    // Load on a short-lived thread and never run a message loop: some plugins (Elgato EQ) create hidden windows
+    // and timers that crash or hang them when served; those windows go away with the thread that made them.
     let opened = || -> anyhow::Result<(Box<dyn Backend>, Channel)> {
         let format = Format::from_tag(&format).ok_or_else(|| anyhow::anyhow!("bad format"))?;
-        let mut b = crate::plugin::open(format, &path, rate)?;
-        if let Some(s) = state.and_then(|s| B64.decode(s).ok()) { if let Err(e) = b.load(&s) { eprintln!("[miclink] plugin state restore failed: {e}"); } }
+        let b = std::thread::spawn(move || -> anyhow::Result<Box<dyn Backend>> {
+            let mut b = crate::plugin::open(format, &path, rate)?;
+            if let Some(s) = state.and_then(|s| B64.decode(s).ok()) { if let Err(e) = b.load(&s) { eprintln!("[miclink] plugin state restore failed: {e}"); } }
+            Ok(b)
+        }).join().map_err(|_| anyhow::anyhow!("the plugin failed while loading"))??;
         Ok((b, Channel::new(&shm, false)?))
     };
     let (mut backend, ch) = match opened() { Ok(x) => x, Err(e) => return say(&FromHost::Failed { error: format!("{e:#}") }) };
@@ -274,15 +278,14 @@ pub(crate) fn host_main() {
     });
     say(&FromHost::Loaded { name, params });
 
-    loop {
-        crate::plugin_window::pump();
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(ToHost::Set { id, value }) => {
+    for m in rx {
+        match m {
+            ToHost::Set { id, value } => {
                 let text = { let mut b = lock(&backend); b.set(id, value); b.text(id, value) };
                 say(&FromHost::Text { id, value: value as f32, text });
             }
-            Ok(ToHost::Save { n }) => { let state = lock(&backend).save().map(|s| B64.encode(s)); say(&FromHost::Saved { n, state }); }
-            Ok(ToHost::Restore { state }) => {
+            ToHost::Save { n } => { let state = lock(&backend).save().map(|s| B64.encode(s)); say(&FromHost::Saved { n, state }); }
+            ToHost::Restore { state } => {
                 let params = {
                     let mut b = lock(&backend);
                     if let Some(s) = B64.decode(state).ok() { if let Err(e) = b.load(&s) { eprintln!("[miclink] plugin state restore failed: {e}"); } }
@@ -290,8 +293,7 @@ pub(crate) fn host_main() {
                 };
                 say(&FromHost::Params { params });
             }
-            Ok(ToHost::Load { .. }) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            ToHost::Load { .. } => {}
         }
     }
 }

@@ -104,6 +104,18 @@ fn a_missing_file_is_a_clear_error() {
     assert!(e.contains("not found"), "{e}");
 }
 
+/// Like Elgato EQ, the test plugin can leave a timer behind that crashes whoever serves it.
+fn a_plugin_timer_is_never_served() {
+    std::env::set_var("MICLINK_TEST_TIMER", "1");
+    take_notices();
+    let h = load(None);
+    std::env::remove_var("MICLINK_TEST_TIMER");
+    h.set_param(0, 1.0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(h.take_changed_state().is_some() && near(level(&h), 0.2));
+    assert!(take_notices().is_empty() && !h.is_down(), "the host ran the plugin's timer");
+}
+
 /// Time for one 10 ms block to go to the plugin's process and back.
 fn round_trip_is_short() {
     let h = load(None);
@@ -128,6 +140,7 @@ fn main() {
         ("a_hang_costs_one_late_block_and_the_plugin_comes_back", a_hang_costs_one_late_block_and_the_plugin_comes_back),
         ("a_plugin_that_keeps_crashing_is_switched_off", a_plugin_that_keeps_crashing_is_switched_off),
         ("a_missing_file_is_a_clear_error", a_missing_file_is_a_clear_error),
+        ("a_plugin_timer_is_never_served", a_plugin_timer_is_never_served),
         ("round_trip_is_short", round_trip_is_short),
     ];
     for (name, test) in tests {

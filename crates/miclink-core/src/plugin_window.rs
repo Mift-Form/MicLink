@@ -277,7 +277,7 @@ fn send_state(gui: &mut Gui, last: &mut Option<Vec<u8>>, moved: &mut bool) {
     *moved = false;
 }
 
-pub(crate) fn pump() {
+fn pump() {
     use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe { let mut m = MSG::default(); while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); } }
 }
