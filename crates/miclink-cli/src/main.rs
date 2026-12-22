@@ -63,7 +63,7 @@ fn main() -> anyhow::Result<()> {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if !quiet {
-                    let line: Vec<String> = h.meters().iter().map(|m| format!("{}:{} {:>6.1}dB x{}", m.kind, m.id, m.peak_db, m.xruns)).collect();
+                    let line: Vec<String> = h.meters().iter().filter(|m| m.kind != "route").map(|m| format!("{}:{} {:>6.1}dB x{}", m.kind, m.id, m.peak_db, m.xruns)).collect();
                     println!("{}", line.join("  |  "));
                 }
                 if seconds.is_some_and(|s| t0.elapsed().as_secs() >= s) { break; }

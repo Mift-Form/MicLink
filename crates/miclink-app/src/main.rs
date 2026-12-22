@@ -21,6 +21,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 
+/// What a meter shows, in dB: it jumps up with the sound and sinks back; `hold` marks the last loud moment.
+#[derive(Clone, Copy)]
+pub struct Level { pub sides: [f32; 2], pub hold: f32, held: std::time::Instant }
+impl Default for Level { fn default() -> Self { Level { sides: [-90.0; 2], hold: -90.0, held: std::time::Instant::now() } } }
+impl Level {
+    fn follow(&mut self, now: [f32; 2], fall: f32) {
+        for (s, n) in self.sides.iter_mut().zip(now) { *s = n.max(*s - fall).max(-90.0); }
+        let top = self.sides[0].max(self.sides[1]);
+        if top >= self.hold { self.hold = top; self.held = std::time::Instant::now(); }
+        else if self.held.elapsed().as_millis() > 900 { self.hold = (self.hold - fall).max(top); }
+    }
+    /// How much a tile lights up: nothing at -54 dB and below, all of it at 0 dB.
+    pub fn glow(&self) -> f32 { crate::theme::meter_pos(self.sides[0].max(self.sides[1])).powf(1.4) }
+}
+
 /// A small floating menu anchored at a point (create channel, create output, add app).
 #[derive(Clone, Copy, PartialEq)]
 pub enum Popup { Channel(egui::Pos2), Output(egui::Pos2), AddApp(egui::Pos2), AddEffect(egui::Pos2) }
@@ -98,7 +113,7 @@ pub struct App {
     engine_error: bool,
     pub restart: bool,
     pub save: bool,
-    pub peaks: HashMap<String, f32>,
+    pub levels: HashMap<String, Level>,
     pub xruns: u64,
     meters_at: std::time::Instant,
     pub in_names: Vec<String>,
@@ -274,7 +289,7 @@ impl App {
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../../../assets/icon_64.rgba")), egui::TextureOptions::LINEAR);
         let mut app = App {
-            ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, peaks: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
+            ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, levels: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs: devs.into_iter().map(|d| (d.id, d.name)).collect(), devs_rx: None, names_tx: spawn_namer(), named: vec![], devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
             create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, born: std::time::Instant::now(), steps: scripted_steps(), icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
@@ -647,8 +662,7 @@ impl App {
         self.meters_at = std::time::Instant::now();
         for m in h.meters() {
             self.xruns += m.xruns;
-            let e = self.peaks.entry(format!("{}:{}", m.kind, m.id)).or_insert(-90.0);
-            *e = if m.peak_db > *e { m.peak_db } else { (*e - fall).max(m.peak_db).max(-90.0) };
+            self.levels.entry(format!("{}:{}", m.kind, m.id)).or_default().follow(m.sides_db, fall);
         }
     }
 

@@ -228,16 +228,16 @@ pub fn tile_hue(i: usize, dark: bool) -> Color32 {
     if dark { Color32::from_rgb(r, g, b) } else { Color32::from_rgb((r as f32 * 0.92) as u8, (g as f32 * 0.92) as u8, (b as f32 * 0.92) as u8) }
 }
 
-/// Flat tile with a background response (for click-to-edit); `inner` lays out left-to-right, vertically centred.
-pub fn tile<R>(ui: &mut egui::Ui, size: Vec2, fill: Color32, id: egui::Id, inner: impl FnOnce(&mut egui::Ui, bool) -> R) -> (egui::Response, R) {
+/// Flat tile with a background response (for click-to-edit) that lights up green by `glow` (0..1, the sound in it); `inner` lays out left-to-right, vertically centred.
+pub fn tile<R>(ui: &mut egui::Ui, size: Vec2, fill: Color32, glow: f32, id: egui::Id, inner: impl FnOnce(&mut egui::Ui, bool) -> R) -> (egui::Response, R) {
     let c = p(ui);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let hovered = ui.rect_contains_pointer(rect);
     let bg = ui.interact(rect, id, Sense::click());
     let hv = ease(ui.ctx(), id.with("hov"), bg.hovered() && fill == c.tile, 0.14);
     let fill = if fill == c.tile { lerp_color(c.tile, c.tile_hover, hv) } else { fill };
-    ui.painter().rect_filled(rect, 12.0, fill);
-    ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(rect, 12.0, lerp_color(fill, c.ok, GLOW * glow));
+    ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, lerp_color(c.tile_border, c.ok, 0.8 * glow)), egui::StrokeKind::Inside);
     let inner_rect = rect.shrink2(Vec2::new(10.0, 0.0));
     // a child ui draws on top without moving the parent layout cursor (scope_builder would)
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -245,12 +245,21 @@ pub fn tile<R>(ui: &mut egui::Ui, size: Vec2, fill: Color32, id: egui::Id, inner
     (bg, r)
 }
 
+/// Share of green in a tile at full level: clearly lit, with its text still easy to read.
+const GLOW: f32 = 0.42;
+/// Secondary text on a tile, kept readable while the tile is lit.
+pub fn muted_on(c: &Pal, glow: f32) -> Color32 { lerp_color(c.muted, c.text, glow) }
+
+/// Where a level sits on a meter, 0..1.
+pub fn meter_pos(db: f32) -> f32 { ((db + 54.0) / 54.0).clamp(0.0, 1.0) }
+
 pub fn db_text(v: f32) -> String {
     if v < 0.001 { "-inf dB".into() } else { format!("{:+.1} dB", 20.0 * v.log10()) }
 }
 
-/// Pill fader 0..1.5 (1.0 = 0 dB): flat track, quiet fill, round thumb. Double-click resets to 0 dB.
-pub fn fader(ui: &mut egui::Ui, v: &mut f32, width: f32) -> bool {
+/// Pill fader 0..1.5 (1.0 = 0 dB) with the live level inside its track: a green bar per side and a mark at the last
+/// peak. Double-click resets to 0 dB.
+pub fn fader(ui: &mut egui::Ui, v: &mut f32, width: f32, level: &crate::Level) -> bool {
     let c = p(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click_and_drag());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -269,21 +278,24 @@ pub fn fader(ui: &mut egui::Ui, v: &mut f32, width: f32) -> bool {
         if step != 0.0 { *v = (*v + step).clamp(0.0, 1.5); changed = true; }
     }
     let cy = rect.center().y;
-    let track = Rect::from_min_max(Pos2::new(rect.left(), cy - 4.0), Pos2::new(rect.right(), cy + 4.0));
-    ui.painter().rect_filled(track, 4.0, c.track);
+    let track = Rect::from_min_max(Pos2::new(rect.left(), cy - 6.0), Pos2::new(rect.right(), cy + 6.0));
+    ui.painter().rect_filled(track, 6.0, c.track);
     let tx = x0 + (x1 - x0) * (*v / 1.5);
-    let mut fill = track;
-    fill.set_right(tx);
-    if *v > 0.001 { ui.painter().rect_filled(fill, 4.0, c.track_fill); }
+    let at = |db: f32| track.left() + track.width() * meter_pos(db);
+    for (db, top) in level.sides.into_iter().zip([track.top() + 0.5, cy + 0.5]) {
+        // cut from a full-length bar, so it keeps the round ends of the track
+        let full = Rect::from_min_max(Pos2::new(track.left() + 0.5, top), Pos2::new(track.right() - 0.5, top + 5.0));
+        let clip = full.with_max_x(at(db)).intersect(ui.clip_rect());
+        let round = if top < cy { CornerRadius { nw: 5, ne: 5, sw: 1, se: 1 } } else { CornerRadius { nw: 1, ne: 1, sw: 5, se: 5 } };
+        if clip.width() > 0.5 { ui.painter().with_clip_rect(clip).rect_filled(full, round, c.ok); }
+    }
+    if meter_pos(level.hold) > 0.02 { ui.painter().vline(at(level.hold).min(track.right() - 3.0), track.y_range(), Stroke::new(1.5, c.text)); }
     let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered() || resp.dragged(), 0.12);
     ui.painter().circle_filled(Pos2::new(tx, cy), 6.5 + 1.5 * hv, c.thumb);
     if resp.has_focus() { ui.painter().rect_stroke(rect, 4.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Outside); }
     if resp.hovered() || resp.dragged() { resp.on_hover_text(db_text(*v)); }
     changed
 }
-
-/// Level indicator glyph: green when there is signal.
-pub fn activity_color(ui: &egui::Ui, db: f32) -> Color32 { if db > -50.0 { p(ui).ok } else { p(ui).muted } }
 
 pub fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
     let c = p(ui);

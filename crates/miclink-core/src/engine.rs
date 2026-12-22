@@ -28,8 +28,19 @@ impl AF {
     fn new(v: f32) -> Self { AF(AtomicU32::new(v.to_bits())) }
     fn get(&self) -> f32 { f32::from_bits(self.0.load(Relaxed)) }
     fn set(&self, v: f32) { self.0.store(v.to_bits(), Relaxed) }
-    fn max(&self, v: f32) { if v > self.get() { self.set(v) } }
     fn take(&self) -> f32 { f32::from_bits(self.0.swap(0, Relaxed)) }
+}
+
+/// Loudest sample per side since it was last read.
+#[derive(Default)]
+struct Peak([AF; 2]);
+impl Peak {
+    fn add(&self, buf: &[f32]) {
+        let mut top = [0.0f32; 2];
+        for f in buf.chunks_exact(2) { for (t, s) in top.iter_mut().zip(f) { *t = t.max(s.abs()); } }
+        for (a, v) in self.0.iter().zip(top) { if v > a.get() { a.set(v) } }
+    }
+    fn take(&self) -> [f32; 2] { [self.0[0].take(), self.0[1].take()] }
 }
 
 struct Strip {
@@ -37,12 +48,12 @@ struct Strip {
     rate: u32,
     volume: AF,
     muted: AtomicBool,
-    peak: AF,
+    peak: Peak,
     dropped: AtomicU64,
     chain: Mutex<Vec<Box<dyn Effect>>>,
 }
-struct Route { channel: String, mix: String, gain: AF, muted: AtomicBool, blocked: bool, rate: u32, chain: Mutex<Vec<Box<dyn Effect>>> }
-struct Monitor { mix: AtomicUsize, volume: AF, muted: AtomicBool, peak: AF }
+struct Route { channel: String, mix: String, gain: AF, muted: AtomicBool, blocked: bool, rate: u32, peak: Peak, chain: Mutex<Vec<Box<dyn Effect>>> }
+struct Monitor { mix: AtomicUsize, volume: AF, muted: AtomicBool, peak: Peak }
 
 struct Shared {
     channels: Vec<Strip>,
@@ -58,7 +69,10 @@ pub enum StripKind { Channel, Mix, /// One crosspoint; its id is "<channel id>|<
     Route }
 
 #[derive(Clone, Debug)]
-pub struct Meter { pub kind: &'static str, pub id: String, pub peak_db: f32, pub xruns: u64 }
+pub struct Meter { /// "channel", "mix", "monitor" or "route" (one crosspoint, id "<channel id>|<mix id>")
+    pub kind: &'static str, pub id: String, /// the louder side
+    pub peak_db: f32, /// left, right
+    pub sides_db: [f32; 2], pub xruns: u64 }
 
 pub struct Engine;
 
@@ -137,11 +151,11 @@ impl Engine {
         };
         let mut channels = vec![];
         for (i, c) in cfg.channels.iter().enumerate() {
-            channels.push(Strip { id: c.id.clone(), rate: op.ins[i].1, volume: AF::new(c.volume), muted: c.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&c.fx, &c.fx_on, op.ins[i].1)) });
+            channels.push(Strip { id: c.id.clone(), rate: op.ins[i].1, volume: AF::new(c.volume), muted: c.muted.into(), peak: Peak::default(), dropped: 0.into(), chain: Mutex::new(build_chain(&c.fx, &c.fx_on, op.ins[i].1)) });
         }
         let mut mixes = vec![];
         for (i, m) in cfg.mixes.iter().enumerate() {
-            mixes.push(Strip { id: m.id.clone(), rate: op.outs[i].1, volume: AF::new(m.volume), muted: m.muted.into(), peak: AF::new(0.0), dropped: 0.into(), chain: Mutex::new(build_chain(&m.fx, &m.fx_on, op.outs[i].1)) });
+            mixes.push(Strip { id: m.id.clone(), rate: op.outs[i].1, volume: AF::new(m.volume), muted: m.muted.into(), peak: Peak::default(), dropped: 0.into(), chain: Mutex::new(build_chain(&m.fx, &m.fx_on, op.outs[i].1)) });
         }
         // Feedback guard: a loopback channel capturing device D must never feed a mix that plays on D.
         let routes: Vec<Route> = cfg.routes.iter().map(|r| {
@@ -149,14 +163,14 @@ impl Engine {
             let mi = cfg.mixes.iter().position(|m| m.id == r.mix).unwrap();
             let blocked = cfg.channels[ci].kind == SourceKind::Loopback && op.ins[ci].3 == op.outs[mi].3;
             let chain = build_chain(&r.fx, &r.fx_on, op.outs[mi].1);
-            Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: (r.muted || r.enabled.unwrap_or(r.gain > 0.0) == false).into(), blocked, rate: op.outs[mi].1, chain: Mutex::new(chain) }
+            Route { channel: r.channel.clone(), mix: r.mix.clone(), gain: AF::new(if blocked { 0.0 } else { r.gain }), muted: (r.muted || r.enabled.unwrap_or(r.gain > 0.0) == false).into(), blocked, rate: op.outs[mi].1, peak: Peak::default(), chain: Mutex::new(chain) }
         }).collect();
         let mon_idx = cfg.monitor.as_ref().and_then(|m| m.mix.as_ref()).and_then(|id| cfg.mixes.iter().position(|x| &x.id == id)).unwrap_or(NO_MIX);
         let monitor = Monitor {
             mix: AtomicUsize::new(mon_idx),
             volume: AF::new(cfg.monitor.as_ref().map_or(1.0, |m| m.volume)),
             muted: cfg.monitor.as_ref().is_some_and(|m| m.muted).into(),
-            peak: AF::new(0.0),
+            peak: Peak::default(),
         };
         let shared = Arc::new(Shared { channels, mixes, routes, monitor, lost: false.into() });
         let mix_ids = cfg.mixes.iter().map(|m| m.id.clone()).collect();
@@ -290,11 +304,12 @@ impl EngineHandle {
 
     /// Peak since last call (peak-hold reset) plus drop/underrun counters. The monitor appears as kind "monitor".
     pub fn meters(&self) -> Vec<Meter> {
-        let to_db = |p: f32| 20.0 * p.max(1e-6).log10();
+        let read = |kind, id: String, peak: &Peak, xruns| { let sides_db = peak.take().map(|p| 20.0 * p.max(1e-6).log10()); Meter { kind, id, peak_db: sides_db[0].max(sides_db[1]), sides_db, xruns } };
         let mut v = vec![];
-        for s in &self.shared.channels { v.push(Meter { kind: "channel", id: s.id.clone(), peak_db: to_db(s.peak.take()), xruns: s.dropped.load(Relaxed) }); }
-        for s in &self.shared.mixes { v.push(Meter { kind: "mix", id: s.id.clone(), peak_db: to_db(s.peak.take()), xruns: s.dropped.load(Relaxed) }); }
-        v.push(Meter { kind: "monitor", id: "monitor".into(), peak_db: to_db(self.shared.monitor.peak.take()), xruns: 0 });
+        for s in &self.shared.channels { v.push(read("channel", s.id.clone(), &s.peak, s.dropped.load(Relaxed))); }
+        for s in &self.shared.mixes { v.push(read("mix", s.id.clone(), &s.peak, s.dropped.load(Relaxed))); }
+        for r in &self.shared.routes { v.push(read("route", format!("{}|{}", r.channel, r.mix), &r.peak, 0)); }
+        v.push(read("monitor", "monitor".into(), &self.shared.monitor.peak, 0));
         v
     }
 
@@ -382,7 +397,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                 run_chain(&strip.chain, buf);
                 let target = if strip.muted.load(Relaxed) { 0.0 } else { strip.volume.get() };
                 apply_ramp(buf, &mut gain_prev, target);
-                strip.peak.max(peak_of(buf));
+                strip.peak.add(buf);
                 for o in outs_p.iter_mut() {
                     if !push(&mut o.prod, buf) { strip.dropped.fetch_add(1, Relaxed); }
                 }
@@ -424,13 +439,14 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                     if rd.underruns > *last_ur { strip.dropped.fetch_add(rd.underruns - *last_ur, Relaxed); *last_ur = rd.underruns; }
                     run_chain(&route.chain, t); // effects on this crosspoint only
                     apply_ramp(t, &mut route_gain_prev[k], target);
+                    route.peak.add(t);
                     for (d, s) in mix.iter_mut().zip(t.iter()) { *d += *s; }
                 }
                 run_chain(&strip.chain, mix);
                 let target = if strip.muted.load(Relaxed) { 0.0 } else { strip.volume.get() };
                 apply_ramp(mix, &mut gain_prev, target);
                 for s in mix.iter_mut() { *s = s.clamp(-1.0, 1.0); }
-                strip.peak.max(peak_of(mix));
+                strip.peak.add(mix);
                 if let Some(p) = mon_prod.as_mut() {
                     if sh2.monitor.mix.load(Relaxed) == mi { push(p, mix); }
                 }
@@ -466,7 +482,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                 let target = if mon.muted.load(Relaxed) { 0.0 } else { mon.volume.get() };
                 apply_ramp(t, &mut gain_prev, target);
                 for s in t.iter_mut() { *s = s.clamp(-1.0, 1.0); }
-                mon.peak.max(peak_of(t));
+                mon.peak.add(t);
                 for (i, fr) in chunk.chunks_exact_mut(nch).enumerate() {
                     fr.fill(0.0);
                     if nch == 1 { fr[0] = 0.5 * (t[i * 2] + t[i * 2 + 1]); } else { fr[0] = t[i * 2]; fr[1] = t[i * 2 + 1]; }
@@ -502,8 +518,6 @@ fn push(p: &mut Producer<f32>, b: &[f32]) -> bool {
     match p.write_chunk_uninit(b.len()) { Ok(c) => { c.fill_from_iter(b.iter().copied()); true } Err(_) => false }
 }
 
-fn peak_of(b: &[f32]) -> f32 { b.iter().fold(0.0f32, |m, x| m.max(x.abs())) }
-
 /// Multiply interleaved stereo by a gain that moves linearly from `*prev` to `target` over the block (no zipper noise).
 fn apply_ramp(buf: &mut [f32], prev: &mut f32, target: f32) {
     let n = (buf.len() / 2).max(1) as f32;
@@ -520,6 +534,15 @@ fn apply_ramp(buf: &mut [f32], prev: &mut f32, target: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peaks_are_kept_per_side_until_read() {
+        let p = Peak::default();
+        p.add(&[0.1, -0.5, -0.3, 0.2]);
+        p.add(&[0.2, 0.0]);
+        assert_eq!(p.take(), [0.3, 0.5]);
+        assert_eq!(p.take(), [0.0, 0.0]);
+    }
+
     #[test]
     fn ramp_is_smooth_and_reaches_target() {
         let mut b = vec![1.0f32; 200];
