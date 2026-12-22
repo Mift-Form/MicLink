@@ -39,6 +39,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "{#Root}\target\release\miclink-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\target\release\miclink.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\licenses\MPL-2.0.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#Root}\examples\*"; DestDir: "{app}\examples"; Flags: ignoreversion
 ; third-party: Virtual Cables (MIT) and USBip (BSD-2-Clause) with their licenses
 Source: "{#VcDir}\VirtualCables.exe"; DestDir: "{app}\VirtualCables"; Flags: ignoreversion; Tasks: vcables

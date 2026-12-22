@@ -1,56 +1,49 @@
 # MicLink
 
-Virtual audio mixer for Windows, written in Rust. Model: **input channels × output mixes**, a crosspoint
-(gain + mute) at every intersection, effect chains on every channel and every mix. Built primarily for the
-**Elgato Wave:3**, but works with any WASAPI device.
+A virtual audio mixer for Windows, written in Rust: inputs in the rows, outputs in the columns, and at every
+crossing its own volume, mute and effects. Built around the **Elgato Wave:3**, works with any audio device.
 
-## Status (engine phase)
+## What it does
 
-| Feature | State |
-|---|---|
-| Device enumeration (WASAPI) | done |
-| N channels × M mixes, per-crosspoint gain/mute, channel & mix faders | done, live-controllable |
-| Capture and loopback sources | done |
-| Mixed device clocks (drift-compensating resampler) | done |
-| Built-in FX: EQ (peak/shelf/HP/LP), gate, compressor, gain | done, unit-tested |
-| Standalone GUI (`miclink-app`): matrix mixer wired to the engine, live meters, FX editor | done (preview look) |
-| Config file + start with Windows (`HKCU\...\Run`) | done |
-| VST3 hosting (via `vst3-host`): load, process, save/restore state, native editor window, live add/remove (no restart) | done; tested with the Elgato EQ, editor window not yet verified |
-| Monitor ("Listening to <mix> on <device>") | done |
-| Feedback guard (loopback of a device never feeds a mix playing on it) | done |
-| VST2, per-app routing, own virtual-audio driver, Wave:3 HID (hardware knob/mute) | later |
+- **Mixer**: any number of inputs and outputs. Inputs are microphones or categories (Music, Games, Browser...):
+  put an app in a category and Windows sends its sound there by itself. Everything lights up in green with the sound.
+- **Virtual cables**, made when you add a category or a virtual output and removed with it. They carry the name you
+  give them, `<name> (MicLink)`, and follow it when you rename. Pick a virtual output as the microphone in Discord or OBS.
+- **Audio Flow**: the whole setup drawn as a map, from the apps to the devices. Click a box to follow its sound.
+- **Soundboard**: a page of sounds with an emoji or a picture each, categories, trimming, fades, volume, four ways of
+  playing, and keyboard shortcuts that also work in other apps and while the window is closed. It has a channel of its own in the mixer,
+  without a virtual cable. MP3, WAV, OGG Vorbis, FLAC, M4A/AAC and AIFF.
+- **Effects** on every input, output and crossing: EQ, gate, compressor, gain, and your own **VST3** and **VST2**
+  plugins, each in a process of its own so that a plugin that crashes does not take the mixer down.
+- Closing the window keeps MicLink running next to the clock. Right-click the icon to quit.
+- Starts with Windows (optional), and updates itself.
 
-Channels like "Music/Game/Browser" need *virtual devices*; those can't be created from user mode.
-Until MicLink ships its own driver, use any virtual cable as a capture source.
+## Install
 
-## Use
+Take `MicLink-Setup-<version>.exe` from [Releases](https://github.com/Mift-Form/MicLink/releases). It also installs,
+unless you untick it, what virtual cables need: the Microsoft-signed [USBip](https://github.com/vadimgrn/usbip-win2)
+driver and the [Virtual Cables](https://github.com/Tom56785/virtual-cables) service.
+
+Settings are in `%APPDATA%\MicLink\config.json`, the sounds in the `sounds` folder next to it, and what went wrong in `logs\miclink.log`.
+
+## Build
 
 ```
-cargo build --release
-miclink devices                       # list devices
-miclink init                          # write %APPDATA%\MicLink\config.json (Wave:3 mic -> headphones)
-miclink run                           # start engine, live peak meters
-miclink autostart on|off|status
-miclink -c examples\loopback-two-mixes.json run --seconds 10
+cargo build --release              # target\release\miclink-app.exe and miclink.exe
+cargo test --release --workspace
+installer\build.ps1                # installer\output, needs Inno Setup 6
 ```
 
-Config: see `examples/`. Device = case-insensitive name substring (or exact id); omit for the system default.
-
-## Installer (with virtual audio cables)
-
-`installer\build.ps1` builds `installer\output\MicLink-Setup-<version>.exe` (needs Rust and Inno Setup 6).
-It bundles MicLink plus, as an optional task, the virtual cables:
-
-- [USBip (usbip-win2)](https://github.com/vadimgrn/usbip-win2), BSD-2-Clause, Microsoft-signed driver, installed silently
-- [Virtual Cables](https://github.com/Tom56785/virtual-cables), MIT, set up as a Windows service with six cables:
-  MicLink Music / Game / Browser / Voice Chat / Stream Mix / Record Mix
-
-Both packages are pinned by version and SHA-256 in `build.ps1`; their licenses are installed under `licenses\`.
-Each cable shows up as a normal playback + recording device: use the recording side as a MicLink input
-and the playback side as a MicLink output.
+`miclink-app --tray` starts next to the clock, `miclink-app --quit` closes the copy that is running.
+`miclink.exe` is the command line: `devices`, `init`, `run`, `autostart on|off|status`, `default`, `cables list|add|remove`.
+Setups to try are in `examples/`.
 
 ## Updates
 
-MicLink checks the public GitHub releases at start and every 6 hours, downloads the portable zip, verifies its
-SHA-256 against the digest GitHub publishes for the release asset, swaps its own files and restarts. No admin
-rights and no button. To publish an update: GitHub > Actions > **Release** > *Run workflow* (or push a `v*` tag).
+MicLink checks the GitHub releases at start and every 6 hours. It downloads the portable zip and installs it only if it is
+signed with the MicLink release key (Ed25519, over the version and the SHA-256 of the file). No admin rights needed.
+To publish one: GitHub > Actions > **Release** > *Run workflow*, with the key saved as the `MICLINK_SIGNING_KEY` secret.
+
+## License
+
+MIT. Software by others: see [THIRD_PARTY.md](THIRD_PARTY.md).
