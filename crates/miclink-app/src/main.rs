@@ -2,6 +2,7 @@
 //! MicLink standalone: mixer matrix (inputs as rows x outputs as columns) wired to the real engine.
 //! Categories (virtual channels) own a virtual cable that is created when you add them and removed with them.
 mod dialogs;
+mod flow;
 mod system;
 mod theme;
 mod tray;
@@ -36,6 +37,9 @@ impl Level {
     /// How much a tile lights up: nothing at -54 dB and below, all of it at 0 dB.
     pub fn glow(&self) -> f32 { crate::theme::meter_pos(self.sides[0].max(self.sides[1])).powf(1.4) }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page { Mixer, Flow }
 
 /// A small floating menu anchored at a point (create channel, create output, add app).
 #[derive(Clone, Copy, PartialEq)]
@@ -103,6 +107,9 @@ pub struct Drag { pub column: bool, pub id: String, /// pointer position inside 
     pub grab: f32 }
 
 pub struct App {
+    pub page: Page,
+    /// Audio Flow: the node whose paths are shown.
+    pub flow_pick: Option<String>,
     pub drag: Option<Drag>,
     ctx: egui::Context,
     pub cfg: Config,
@@ -304,6 +311,7 @@ impl App {
             ctx.request_repaint();
         });
         let mut app = App {
+            page: Page::Mixer, flow_pick: None,
             ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, levels: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs: devs.into_iter().map(|d| (d.id, d.name)).collect(), devs_rx: None, names_tx: spawn_namer(), named: vec![], devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router, tray_rx, hidden: false, quitting: false, pointer_gone: false, router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
@@ -332,6 +340,7 @@ impl App {
             }
             Ok("addfx") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.popup = Some(Popup::AddEffect(egui::pos2(602.0, 215.0))); }
             Ok("settings") => app.settings_open = true,
+            Ok("flow") => app.page = Page::Flow,
             Ok("stress") => app.stress = Some((std::time::Instant::now(), 0)),
             Ok("selftest") => {
                 app.selftest = Some(std::time::Instant::now());
@@ -695,6 +704,9 @@ impl App {
             ctx.all_styles_mut(|s| s.animation_time = if theme::reduced_motion() { 0.0 } else { 0.22 });
         }
     }
+
+    /// What Windows calls a device the setup refers to by id, or by (part of) its name.
+    pub fn device_name(&self, d: &str) -> String { self.devs.iter().find(|(id, _)| id.eq_ignore_ascii_case(d)).map_or_else(|| d.to_string(), |(_, n)| n.clone()) }
 
     pub fn refresh_apps(&mut self) {
         if self.apps_refreshed.is_some_and(|t| t.elapsed().as_secs() < 2) { return; }

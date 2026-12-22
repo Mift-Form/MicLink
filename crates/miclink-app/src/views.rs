@@ -1,8 +1,8 @@
-//! Main screen: sidebar, title with the "listening to" controls, and the inputs x outputs matrix.
+//! Window frame, sidebar and the Mixer page (the inputs x outputs matrix).
 //! Every strip uses the same fixed slots (icon | name | mute | fader | action) so rows line up exactly,
 //! and crosspoint content is centred in its tile.
 use crate::theme::{appear, caption, ease, fader, glide, glyph_at, glyph_button, grow, icon_tile, left_label, lerp_color, muted_on, p, strip_icon, tile, tile_hue, Glyph};
-use crate::{App, Drag, Pending, Popup, Target};
+use crate::{App, Drag, Page, Pending, Popup, Target};
 use eframe::egui::{self, Align, Color32, Layout, Pos2, Rect, RichText, Sense, Vec2};
 use miclink_core::config::SourceKind;
 
@@ -59,7 +59,9 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     ui.add_space(10.0);
     sidebar_title(ui, "Tools");
     ui.add_space(4.0);
-    nav_item(ui, Glyph::Mixer, "Mixer", true);
+    for (page, glyph, label) in [(Page::Mixer, Glyph::Mixer, "Mixer"), (Page::Flow, Glyph::Flow, "Audio Flow")] {
+        if nav_item(ui, glyph, label, app.page == page).clicked() && app.page != page { app.page = page; app.popup = None; app.edit_open = None; app.flow_pick = None; }
+    }
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if nav_item(ui, Glyph::Gear, "Settings", app.settings_open).clicked() { pend.toggle_settings = true; }
     });
@@ -286,10 +288,8 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
         let main = Rect::from_min_max(Pos2::new(full.left() + SIDEBAR_W + 24.0, body_top + 18.0), Pos2::new(full.right() - 24.0, full.bottom() - 12.0));
         if !ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false)) { ui.painter().rect_stroke(full, 0.0, egui::Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside); }
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Mixer").size(28.0).strong());
-            });
-            ui.add_space(14.0);
+            if app.page == Page::Flow { return crate::flow::draw(app, ui); }
+            crate::theme::page_title(ui, "Mixer", None);
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| matrix(app, ui, pend));
             if app.drag.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
         });
@@ -306,7 +306,7 @@ fn title_bar(ui: &mut egui::Ui, rect: Rect, logo: egui::TextureId) {
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0, c.tile_border));
     // mark + name
     let mark = Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(22.0));
-    crate::theme::paint_texture(ui.painter(), logo, mark);
+    crate::theme::paint_texture(ui.painter(), logo, mark, 1.0);
     ui.painter().text(rect.left_center() + Vec2::new(46.0, 0.0), egui::Align2::LEFT_CENTER, "MicLink", egui::FontId::proportional(13.0), c.text);
 
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));

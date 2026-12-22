@@ -26,7 +26,7 @@ fn menu_row(ui: &mut egui::Ui, tex: Option<TextureId>, glyph: Glyph, label: &str
     ui.painter().rect_filled(rect, 10.0, c.tile_hover.gamma_multiply(hv));
     let icon_c = rect.left_center() + Vec2::new(22.0, 0.0);
     match tex {
-        Some(t) => paint_texture(ui.painter(), t, Rect::from_center_size(icon_c, Vec2::splat(22.0))),
+        Some(t) => paint_texture(ui.painter(), t, Rect::from_center_size(icon_c, Vec2::splat(22.0)), 1.0),
         None => glyph_at(ui, icon_c, glyph, c.muted),
     }
     ui.painter().text(rect.left_center() + Vec2::new(44.0, 0.0), Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), c.text);
@@ -504,7 +504,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(300.0, 150.0), Sense::hover());
                 let tile_r = Rect::from_center_size(rect.center(), Vec2::splat(132.0));
                 match first_icon {
-                    Some(tex) => paint_texture(ui.painter(), tex, tile_r),
+                    Some(tex) => paint_texture(ui.painter(), tex, tile_r, 1.0),
                     None => { ui.painter().rect_filled(tile_r, 34.0, hue); crate::theme::glyph_scaled(ui, tile_r.center(), glyph, ink.gamma_multiply(0.6), 4.2); }
                 }
                 ui.add_space(22.0);
@@ -542,7 +542,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                                            match icon_ids.get(ai).copied().flatten() { Some(tex) => paint_texture(ui.painter(), tex, r), None => { ui.painter().rect_filled(r, 8.0, c.tile_hover); glyph_at(ui, r.center(), Glyph::Apps, c.muted); } }
+                                            match icon_ids.get(ai).copied().flatten() { Some(tex) => paint_texture(ui.painter(), tex, r, 1.0), None => { ui.painter().rect_filled(r, 8.0, c.tile_hover); glyph_at(ui, r.center(), Glyph::Apps, c.muted); } }
                                             ui.add_space(4.0);
                                             ui.label(RichText::new(&a.name).size(14.0));
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

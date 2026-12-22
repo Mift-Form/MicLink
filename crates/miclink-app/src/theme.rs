@@ -126,7 +126,7 @@ pub fn setup(ctx: &egui::Context) {
 // ---------------------------------------------------------------- glyphs (drawn)
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Glyph { ChevronUp, Apps, Trash, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Chevron, Window, Folder }
+pub enum Glyph { ChevronUp, Apps, Trash, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Chevron, Window, Folder, Flow }
 
 fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: f32) {
     let at = |x: f32, y: f32| Pos2::new(c.x + x * scale, c.y + y * scale);
@@ -196,6 +196,11 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: 
         Glyph::Window => {
             painter.rect_stroke(Rect::from_min_max(at(-7.5, -6.0), at(7.5, 6.5)), 2.0, st, egui::StrokeKind::Middle);
             painter.line_segment([at(-7.5, -2.5), at(7.5, -2.5)], st);
+        }
+        Glyph::Flow => {
+            painter.add(egui::Shape::line(vec![at(5.5, -5.0), at(1.0, -5.0), at(-2.5, 0.0), at(1.0, 5.0), at(5.5, 5.0)], st));
+            painter.line_segment([at(-6.0, 0.0), at(-2.5, 0.0)], st);
+            for (x, y) in [(-6.5, 0.0), (6.0, -5.0), (6.0, 5.0)] { painter.circle_filled(at(x, y), 2.4 * scale, col); }
         }
         Glyph::Folder => { painter.add(egui::Shape::closed_line(vec![at(-7.5, -5.5), at(-2.0, -5.5), at(0.0, -3.0), at(7.5, -3.0), at(7.5, 6.0), at(-7.5, 6.0)], st)); }
     }
@@ -476,8 +481,23 @@ pub fn param_row(ui: &mut egui::Ui, label: &str, t: &mut f32, value: &str, color
 }
 
 /// Draw a texture (app icon) filling `rect`.
-pub fn paint_texture(painter: &egui::Painter, tex: egui::TextureId, rect: Rect) {
-    painter.image(tex, rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE);
+pub fn paint_texture(painter: &egui::Painter, tex: egui::TextureId, rect: Rect, opacity: f32) {
+    painter.image(tex, rect, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)), Color32::WHITE.gamma_multiply(opacity));
+}
+
+/// One line of text starting at `at` (vertically centred on it), cut with "…" when wider than `w`.
+pub fn short_text(ui: &egui::Ui, at: Pos2, text: &str, size: f32, col: Color32, w: f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(size), col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(w.max(0.0));
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    ui.painter().galley(Pos2::new(at.x, at.y - g.size().y / 2.0), g, col);
+}
+
+/// Heading of a page, with an optional line below it.
+pub fn page_title(ui: &mut egui::Ui, title: &str, sub: Option<&str>) {
+    ui.label(egui::RichText::new(title).size(28.0).strong());
+    if let Some(s) = sub { ui.add_space(-4.0); ui.label(egui::RichText::new(s).size(13.0).color(p(ui).muted)); }
+    ui.add_space(14.0);
 }
 
 /// Glyph drawn at an arbitrary scale (big icon in dialogs).
@@ -490,7 +510,7 @@ pub fn strip_icon(ui: &mut egui::Ui, size: f32, tex: Option<egui::TextureId>, fi
         Some(t) => {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
             ui.painter().rect_filled(rect, 6.0, c.card);
-            paint_texture(ui.painter(), t, Rect::from_center_size(rect.center(), Vec2::splat(size * 0.72)));
+            paint_texture(ui.painter(), t, Rect::from_center_size(rect.center(), Vec2::splat(size * 0.72)), 1.0);
             resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         }
         None => icon_tile(ui, size, fill, glyph, ink),
