@@ -567,8 +567,8 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                         }
                         Target::Mix(i) | Target::Cell(_, i) => {
                             let m = &mut cfg.mixes[i];
-                            if let Some(cb) = &m.cable {
-                                caption(ui, format!("Virtual output. Apps such as OBS or Discord can record from \"Microphone ({})\".", cb.name));
+                            if m.cable.is_some() {
+                                caption(ui, format!("Virtual output. Apps such as OBS or Discord can record from \"{} (MicLink)\".", m.name.trim()));
                             } else if m.pending {
                                 caption(ui, "Virtual output. Apps such as OBS or Discord can record from it.");
                             } else {

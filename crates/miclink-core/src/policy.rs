@@ -72,6 +72,68 @@ pub fn restore_defaults(d: &Defaults) -> anyhow::Result<usize> {
     Ok(n)
 }
 
+// ======================================================================= device names
+use std::mem::ManuallyDrop;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Media::Audio::IMMEndpoint;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0};
+use windows::Win32::System::Com::{STGM_READ, STGM_READWRITE};
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Shell::SHStrDupW;
+
+/// Windows shows a device as "<description> (<device>)".
+const DESCRIPTION: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
+const DEVICE: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 6 };
+/// Path of the hardware an endpoint belongs to, e.g. `{1}.USB\VID_FFFF&PID_CB01&MI_00\...`.
+const HARDWARE: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 2 };
+
+#[derive(Clone, Debug)]
+pub struct Endpoint { /// cpal-style id
+    pub id: String, pub render: bool, pub description: String, pub device: String, pub hardware: String }
+
+fn text_of(s: &IPropertyStore, key: &PROPERTYKEY) -> String { unsafe { s.GetValue(key).map(|v| v.to_string()).unwrap_or_default() } }
+
+/// The audio devices that are connected right now.
+pub fn endpoints() -> Vec<Endpoint> {
+    init_com();
+    let mut out = vec![];
+    unsafe {
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return out };
+        let Ok(all) = en.EnumAudioEndpoints(windows::Win32::Media::Audio::eAll, DEVICE_STATE_ACTIVE) else { return out };
+        for i in 0..all.GetCount().unwrap_or(0) {
+            let Ok(d) = all.Item(i) else { continue };
+            let (Ok(id), Ok(end), Ok(s)) = (d.GetId(), windows::core::Interface::cast::<IMMEndpoint>(&d), d.OpenPropertyStore(STGM_READ)) else { continue };
+            let text = id.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as *const c_void));
+            out.push(Endpoint { id: format!("wasapi:{text}"), render: end.GetDataFlow().is_ok_and(|f| f == eRender), description: text_of(&s, &DESCRIPTION), device: text_of(&s, &DEVICE), hardware: text_of(&s, &HARDWARE) });
+        }
+    }
+    out
+}
+
+/// Make Windows show an endpoint as "<description> (<device>)". Works without admin rights, like renaming it in the
+/// Sound settings. `false` = it was called that already.
+pub fn rename_endpoint(id: &str, description: &str, device: &str) -> anyhow::Result<bool> {
+    init_com();
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let dev = en.GetDevice(&windows::core::HSTRING::from(endpoint_id(id)))?;
+        let now = dev.OpenPropertyStore(STGM_READ)?;
+        if text_of(&now, &DESCRIPTION) == description && text_of(&now, &DEVICE) == device { return Ok(false); }
+        let s = dev.OpenPropertyStore(STGM_READWRITE)?;
+        for (key, text) in [(DESCRIPTION, description), (DEVICE, device)] {
+            // must be VT_LPWSTR: with any other kind of string Windows shows the device without a name
+            let mut v = PROPVARIANT { Anonymous: PROPVARIANT_0 { Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 { vt: VT_LPWSTR, Anonymous: PROPVARIANT_0_0_0 { pwszVal: SHStrDupW(&windows::core::HSTRING::from(text))? }, ..Default::default() }) } };
+            let r = s.SetValue(&key, &v);
+            let _ = PropVariantClear(&mut v);
+            r?;
+        }
+        s.Commit()?;
+    }
+    Ok(true)
+}
+
 // ======================================================================= per-app output routing
 // Windows' own "app volume and device preferences" (Settings > Sound). The factory has no public header; the layout
 // below is the 21H2+ variant used by EarTrumpet (File-New-Project/EarTrumpet, AudioPolicyConfigFactoryVariantFor21H2).

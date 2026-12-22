@@ -15,7 +15,14 @@ pub enum SourceKind {
 
 /// A virtual cable (Virtual Cables service) that carries a category channel or an output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CableRef { pub serial: String, pub name: String }
+pub struct CableRef {
+    pub serial: String,
+    /// The cable's own name in the service, always "MicLink ...". Windows shows the name of the channel instead.
+    pub name: String,
+    /// Ids of its playback and recording devices in Windows. Their names change with the channel, the ids do not.
+    #[serde(default)] pub play: Option<String>,
+    #[serde(default)] pub rec: Option<String>,
+}
 
 /// An application routed into a category channel, identified by its executable name (e.g. `chrome.exe`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

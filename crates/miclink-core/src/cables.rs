@@ -1,7 +1,9 @@
 //! Client for the Virtual Cables service pipe (`\.\pipe\VirtualCables`, open to normal users): list, add and remove
-//! cables at runtime. Each cable shows up in Windows as a playback device "Speakers (<name>)" and a recording
-//! device "Microphone (<name>)". Windows makes every new USB audio device the default, so `add` puts the previous
-//! default devices back.
+//! cables at runtime. Each cable shows up in Windows as a playback and a recording device, which MicLink names after
+//! the channel or output they carry: "<channel> (MicLink)". Windows makes every new USB audio device the default, so
+//! `add` puts the previous default devices back.
+use crate::config::CableRef;
+use crate::policy::{self, Endpoint};
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 
@@ -63,38 +65,61 @@ pub fn clean_name(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Windows names of the two endpoints for a cable.
-pub fn playback_name(cable: &str) -> String { format!("Speakers ({cable})") }
-pub fn recording_name(cable: &str) -> String { format!("Microphone ({cable})") }
+/// The devices (playback, recording) of the cable the service calls number `id`: its USB product id is 0xCB00 + id.
+fn ends(id: u32, among: &[Endpoint]) -> (Option<&Endpoint>, Option<&Endpoint>) {
+    let hw = format!("VID_FFFF&PID_{:04X}&", 0xCB00 + id);
+    let of = |render: bool| among.iter().find(|e| e.render == render && e.hardware.to_uppercase().contains(&hw));
+    (of(true), of(false))
+}
+
+/// Fill in which Windows devices belong to these cables. Nothing to do for those whose devices are still there.
+pub fn locate(cables: &mut [&mut CableRef]) {
+    let active = policy::endpoints();
+    let there = |id: &Option<String>| id.as_ref().is_some_and(|id| active.iter().any(|e| e.id.eq_ignore_ascii_case(id)));
+    let mut known = None;
+    for c in cables.iter_mut().filter(|c| !there(&c.play) || !there(&c.rec)) {
+        let known = known.get_or_insert_with(|| list().unwrap_or_default());
+        let Some(k) = known.iter().find(|k| k.serial == c.serial) else { continue };
+        let (play, rec) = ends(k.id, &active);
+        if let Some(e) = play { c.play = Some(e.id.clone()); }
+        if let Some(e) = rec { c.rec = Some(e.id.clone()); }
+    }
+}
+
+/// Show both devices of a cable in Windows as "<label> (MicLink)". `false` = they were called that already.
+pub fn set_label(device_id: &str, label: &str) -> anyhow::Result<bool> { policy::rename_endpoint(device_id, label, "MicLink") }
 
 /// Create a cable called `name` and wait until Windows shows both endpoints, keeping the default devices unchanged.
-pub fn add(name: &str) -> anyhow::Result<Cable> {
+pub fn add(name: &str) -> anyhow::Result<CableRef> {
     let name = clean_name(name);
     anyhow::ensure!(!name.is_empty(), "cable name is empty");
     let _one = crate::plugin::lock(&BUSY);
     let _quiet = crate::quiet::silence();
-    let before = crate::policy::save_defaults();
+    let before = policy::save_defaults();
     let reply = call(serde_json::json!({"op": "add", "name": name}), SLOW);
     // after a time-out the cable may have been created all the same
     let found = match &reply { Ok(r) => parse(r), Err(_) => list().unwrap_or_default() }.into_iter().find(|c| c.name == name);
     let cable = match (found, reply) { (Some(c), _) => c, (None, Err(e)) => return Err(e), (None, Ok(_)) => anyhow::bail!("the service did not create '{name}'") };
-    let (play, rec) = (playback_name(&name), recording_name(&name));
-    for _ in 0..40 {
-        let devs = crate::devices::list().unwrap_or_default();
-        if devs.iter().any(|d| d.name == play) && devs.iter().any(|d| d.name == rec) { break; }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut made = CableRef { serial: cable.serial, name: cable.name, play: None, rec: None };
+    for _ in 0..80 {
+        // a removed cable that had this number may still be going away: the new one has its own name
+        let active: Vec<Endpoint> = policy::endpoints().into_iter().filter(|e| e.device == name).collect();
+        let (play, rec) = ends(cable.id, &active);
+        (made.play, made.rec) = (play.map(|e| e.id.clone()), rec.map(|e| e.id.clone()));
+        if made.play.is_some() && made.rec.is_some() { break; }
+        std::thread::sleep(Duration::from_millis(250));
     }
-    for _ in 0..3 { std::thread::sleep(std::time::Duration::from_millis(700)); let _ = crate::policy::restore_defaults(&before); }
-    Ok(cable)
+    for _ in 0..3 { std::thread::sleep(Duration::from_millis(700)); let _ = policy::restore_defaults(&before); }
+    Ok(made)
 }
 
 pub fn remove(serial: &str) -> anyhow::Result<()> {
     let _one = crate::plugin::lock(&BUSY);
     let _quiet = crate::quiet::silence();
-    let before = crate::policy::save_defaults();
+    let before = policy::save_defaults();
     call(serde_json::json!({"op": "remove", "serial": serial}), SLOW)?;
-    let _ = crate::policy::restore_defaults(&before);
-    std::thread::sleep(std::time::Duration::from_millis(1500)); // keep the chimes off until Windows has finished
+    let _ = policy::restore_defaults(&before);
+    std::thread::sleep(Duration::from_millis(1500)); // keep the chimes off until Windows has finished
     Ok(())
 }
 
@@ -106,6 +131,16 @@ mod tests {
         let t0 = std::time::Instant::now();
         let r = within(Duration::from_millis(100), || { std::thread::sleep(Duration::from_secs(5)); Ok(()) });
         assert!(r.unwrap_err().to_string().contains("not answering") && t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_cable_finds_its_own_devices() {
+        let e = |id: &str, render, pid: &str| Endpoint { id: id.into(), render, description: "x".into(), device: "MicLink".into(), hardware: format!(r"{{1}}.USB\VID_FFFF&PID_{pid}&MI_00\3&1&0&0000") };
+        let all = [e("p1", true, "CB01"), e("r1", false, "cb01"), e("p17", true, "CB11"), e("r17", false, "CB11")];
+        let ids = |n| { let (p, r) = ends(n, &all); (p.map(|e| e.id.as_str()), r.map(|e| e.id.as_str())) };
+        assert_eq!(ids(1), (Some("p1"), Some("r1")));
+        assert_eq!(ids(17), (Some("p17"), Some("r17")));
+        assert_eq!(ids(2), (None, None));
     }
 
     #[test]

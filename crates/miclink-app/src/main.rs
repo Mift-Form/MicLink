@@ -29,7 +29,9 @@ pub enum Popup { Channel(egui::Pos2), Output(egui::Pos2), AddApp(egui::Pos2), Ad
 pub enum Target { Channel(usize), Mix(usize), /// One crosspoint of the table: (input row, output column).
     Cell(usize, usize) }
 
-type Rebuilt = (Result<EngineHandle, String>, HashSet<String>);
+/// What a background rebuild brings back.
+struct Rebuilt { engine: Result<EngineHandle, String>, unavailable: HashSet<String>, /// our cables, with the devices found for them
+    cables: Vec<CableRef> }
 /// One effect slot: strip kind, strip id, position in the chain.
 pub type FxKey = (StripKind, String, usize);
 
@@ -41,8 +43,8 @@ pub enum Job {
     RemoveCable(String),
 }
 pub enum JobDone {
-    Channel { id: String, cname: String, cable: Result<Cable, String> },
-    Output { id: String, cname: String, cable: Result<Cable, String> },
+    Channel { id: String, cname: String, cable: Result<CableRef, String> },
+    Output { id: String, cname: String, cable: Result<CableRef, String> },
     Removed(Result<(), String>),
     /// The cables that existed at start-up.
     Cables(Vec<Cable>),
@@ -101,7 +103,12 @@ pub struct App {
     meters_at: std::time::Instant,
     pub in_names: Vec<String>,
     pub out_names: Vec<String>,
-    devs_rx: Option<mpsc::Receiver<(Vec<String>, Vec<String>)>>,
+    /// Every connected device: id -> name.
+    devs: HashMap<String, String>,
+    devs_rx: Option<mpsc::Receiver<Vec<devices::DeviceInfo>>>,
+    /// Names to give our cables in Windows: (device id, name), and what was last asked for.
+    names_tx: mpsc::Sender<Vec<(String, String)>>,
+    named: Vec<(String, String)>,
     devs_at: std::time::Instant,
     pub plugins: Scan,
     scan_rx: Option<mpsc::Receiver<Scan>>,
@@ -132,8 +139,8 @@ pub struct App {
     pub popup: Option<Popup>,
     pub edit_tab: usize,
     pub selftest: Option<std::time::Instant>,
-    /// Test hook: MICLINK_CLICKS="ms:x,y;..." clicks inside the window without touching the real mouse (~ moves, + presses, - releases).
-    clicks: std::collections::VecDeque<(u128, egui::Pos2, Option<bool>)>,
+    /// Test hook: input played into the window without touching the real mouse, see `scripted_steps`.
+    steps: std::collections::VecDeque<(u128, Step)>,
     born: std::time::Instant,
     /// Test hook, see `run_stress`.
     stress: Option<(std::time::Instant, u32)>,
@@ -193,19 +200,49 @@ pub fn short_name(dev: &str) -> String {
 }
 
 /// Names of the input and output devices.
-fn device_names() -> (Vec<String>, Vec<String>) {
-    let devs = devices::list().unwrap_or_default();
+fn device_names(devs: &[devices::DeviceInfo]) -> (Vec<String>, Vec<String>) {
     (devs.iter().filter(|d| d.input && !d.output).map(|d| d.name.clone()).collect(), devs.iter().filter(|d| d.output).map(|d| d.name.clone()).collect())
 }
 
-/// Each scripted click is a press followed, a little later, by its release; "ms:~x,y" only moves the pointer there.
-fn scripted_clicks() -> std::collections::VecDeque<(u128, egui::Pos2, Option<bool>)> {
+/// Renames our cables in Windows, off the UI thread. While a name is being typed only the latest one counts.
+fn spawn_namer() -> mpsc::Sender<Vec<(String, String)>> {
+    let (tx, rx) = mpsc::channel::<Vec<(String, String)>>();
+    std::thread::spawn(move || while let Ok(mut want) = rx.recv() {
+        while let Ok(newer) = rx.recv_timeout(std::time::Duration::from_millis(200)) { want = newer; }
+        for (id, name) in want {
+            match cables::set_label(&id, &name) {
+                Ok(true) => miclink_core::logfile::line(format!("device named \"{name} (MicLink)\"")),
+                Ok(false) => {}
+                Err(e) => miclink_core::logfile::line(format!("cannot name a device \"{name} (MicLink)\": {e:#}")),
+            }
+        }
+    });
+    tx
+}
+
+#[derive(Debug)]
+struct DroppedByTest(PathBuf);
+impl egui::DroppedFile for DroppedByTest {
+    fn path(&self) -> &std::path::Path { &self.0 }
+    fn bytes(&self) -> Result<Vec<u8>, String> { std::fs::read(&self.0).map_err(|e| e.to_string()) }
+}
+
+/// One step of a scripted test run.
+enum Step { Move(egui::Pos2), Button(egui::Pos2, bool), Text(String), Drop(PathBuf) }
+
+/// MICLINK_CLICKS="ms:step;...", where a step is `x,y` (click), `~x,y` (move), `+x,y` (press), `-x,y` (release),
+/// `=text` (type) or `@path` (drop a file).
+fn scripted_steps() -> std::collections::VecDeque<(u128, Step)> {
     let spec = std::env::var("MICLINK_CLICKS").unwrap_or_default();
     spec.split(';').filter_map(|c| {
-        let (at, xy) = c.split_once(':')?;
-        let (x, y) = xy.trim_start_matches(['~', '+', '-']).split_once(',')?;
-        Some((at.parse::<u128>().ok()?, egui::pos2(x.parse().ok()?, y.parse().ok()?), xy.chars().next()?))
-    }).flat_map(|(at, p, kind)| match kind { '~' => vec![(at, p, None)], '+' => vec![(at, p, Some(true))], '-' => vec![(at, p, Some(false))], _ => vec![(at, p, Some(true)), (at + 80, p, Some(false))] }).collect()
+        let (at, what) = c.split_once(':')?;
+        let at = at.parse::<u128>().ok()?;
+        if let Some(t) = what.strip_prefix('=') { return Some(vec![(at, Step::Text(t.into()))]); }
+        if let Some(f) = what.strip_prefix('@') { return Some(vec![(at, Step::Drop(f.into()))]); }
+        let (x, y) = what.trim_start_matches(['~', '+', '-']).split_once(',')?;
+        let p = egui::pos2(x.parse().ok()?, y.parse().ok()?);
+        Some(match what.chars().next()? { '~' => vec![(at, Step::Move(p))], '+' => vec![(at, Step::Button(p, true))], '-' => vec![(at, Step::Button(p, false))], _ => vec![(at, Step::Button(p, true)), (at + 80, Step::Button(p, false))] })
+    }).flatten().collect()
 }
 
 impl App {
@@ -228,7 +265,8 @@ impl App {
         };
         cfg.monitor = None; // the "listening to" monitor is no longer part of the UI
         ensure_matrix(&mut cfg);
-        let (in_names, out_names) = device_names();
+        let devs = devices::list().unwrap_or_default();
+        let (in_names, out_names) = device_names(&devs);
         miclink_core::update::cleanup();
         let upd = Arc::new(Mutex::new((String::new(), None)));
         let (upd_check, rx) = mpsc::channel::<()>();
@@ -237,9 +275,9 @@ impl App {
         let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../../../assets/icon_64.rgba")), egui::TextureOptions::LINEAR);
         let mut app = App {
             ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, peaks: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
-            in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs_rx: None, devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
+            in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs: devs.into_iter().map(|d| (d.id, d.name)).collect(), devs_rx: None, names_tx: spawn_namer(), named: vec![], devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
-            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, born: std::time::Instant::now(), clicks: scripted_clicks(), icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
+            create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, born: std::time::Instant::now(), steps: scripted_steps(), icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
             sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None, logged_error: None, drag: None,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
@@ -390,8 +428,8 @@ impl App {
                     match (cable, idx) {
                         (Ok(cb), Some(i)) => {
                             let ch = &mut self.cfg.channels[i];
-                            ch.device = Some(cables::recording_name(&cb.name));
-                            ch.cable = Some(CableRef { serial: cb.serial, name: cb.name });
+                            ch.device = cb.rec.clone();
+                            ch.cable = Some(cb);
                             ch.pending = false;
                             self.restart = true; self.router_dirty = true; self.save = true;
                         }
@@ -407,8 +445,8 @@ impl App {
                     match (cable, idx) {
                         (Ok(cb), Some(i)) => {
                             let m = &mut self.cfg.mixes[i];
-                            m.device = Some(cables::playback_name(&cb.name));
-                            m.cable = Some(CableRef { serial: cb.serial, name: cb.name });
+                            m.device = cb.play.clone();
+                            m.cable = Some(cb);
                             m.pending = false;
                             self.restart = true; self.save = true;
                         }
@@ -456,6 +494,10 @@ impl App {
         c.mixes.sort_by(|a, b| a.id.cmp(&b.id));
         c.routes.sort_by(|a, b| (&a.channel, &a.mix).cmp(&(&b.channel, &b.mix)));
         for x in &mut c.channels { x.hue = None; }
+        // a cable is known by its serial number; which devices Windows made for it is looked up at each rebuild
+        for (cable, device) in c.channels.iter_mut().map(|x| (&mut x.cable, &mut x.device)).chain(c.mixes.iter_mut().map(|x| (&mut x.cable, &mut x.device))) {
+            if let Some(cb) = cable { *device = None; cb.play = None; cb.rec = None; }
+        }
         for x in &mut c.channels { x.volume = 0.0; x.muted = false; x.name.clear(); x.apps.clear(); x.fx_on.clear(); }
         for x in &mut c.mixes { x.volume = 0.0; x.muted = false; x.name.clear(); x.fx_on.clear(); }
         for x in &mut c.routes { x.gain = 0.0; x.muted = false; x.enabled = None; x.fx_on.clear(); }
@@ -478,6 +520,11 @@ impl App {
         let _ = std::thread::Builder::new().name("engine-rebuild".into()).spawn(move || {
             // A missing device (unplugged mic, cable not yet there) must not stop everything else: leave that strip out.
             let mut ecfg = cfg;
+            let mut own: Vec<&mut CableRef> = ecfg.channels.iter_mut().filter_map(|c| c.cable.as_mut()).chain(ecfg.mixes.iter_mut().filter_map(|m| m.cable.as_mut())).collect();
+            if !own.is_empty() { cables::locate(&mut own); }
+            let own: Vec<CableRef> = own.into_iter().map(|c| c.clone()).collect();
+            for c in &mut ecfg.channels { if let Some(id) = c.cable.as_ref().and_then(|cb| cb.rec.clone()) { c.device = Some(id); } }
+            for m in &mut ecfg.mixes { if let Some(id) = m.cable.as_ref().and_then(|cb| cb.play.clone()) { m.device = Some(id); } }
             let mut unavailable = HashSet::new();
             ecfg.channels.retain(|c| {
                 if c.pending { return false; } // cable still being created
@@ -493,7 +540,7 @@ impl App {
             });
             ecfg.routes.retain(|r| ecfg.channels.iter().any(|c| c.id == r.channel) && ecfg.mixes.iter().any(|m| m.id == r.mix));
             let r = Engine::start_after(&ecfg, || { if let Some(h) = &old { h.stop(); } }).map_err(|e| format!("{e:#}"));
-            let _ = tx.send((r, unavailable));
+            let _ = tx.send(Rebuilt { engine: r, unavailable, cables: own });
             ctx.request_repaint();
         });
         self.rebuild = Some((rx, structure));
@@ -502,14 +549,19 @@ impl App {
     /// Pick up a finished background rebuild.
     fn poll_rebuild(&mut self) {
         let Some((rx, structure)) = &self.rebuild else { return };
-        let (res, unavailable) = match rx.try_recv() {
+        let Rebuilt { engine: res, unavailable, cables } = match rx.try_recv() {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => (Err("the audio engine stopped while starting".into()), HashSet::new()),
+            Err(mpsc::TryRecvError::Disconnected) => Rebuilt { engine: Err("the audio engine stopped while starting".into()), unavailable: HashSet::new(), cables: vec![] },
         };
         let same = *structure == self.structure();
         self.rebuild = None;
         self.unavailable = unavailable;
+        for cb in cables {
+            for c in self.cfg.channels.iter_mut().filter(|c| c.cable.as_ref().is_some_and(|x| x.serial == cb.serial)) { c.device = cb.rec.clone().or(c.device.take()); c.cable = Some(cb.clone()); }
+            for m in self.cfg.mixes.iter_mut().filter(|m| m.cable.as_ref().is_some_and(|x| x.serial == cb.serial)) { m.device = cb.play.clone().or(m.device.take()); m.cable = Some(cb.clone()); }
+        }
+        self.named.clear(); // devices that came back may have their old names
         match res {
             Ok(h) => {
                 // plugin settings changed on the old instances meanwhile: carry them over
@@ -556,12 +608,19 @@ impl App {
         self.router_dirty = false;
         let mut want: HashMap<String, String> = HashMap::new();
         for c in &self.cfg.channels {
-            let Some(cb) = &c.cable else { continue };
-            let Ok(dev) = devices::find(Some(&cables::playback_name(&cb.name)), true) else { continue };
-            let id = devices::id_of(&dev);
+            let Some(id) = c.cable.as_ref().and_then(|cb| cb.play.clone()) else { continue };
+            if self.unavailable.contains(&format!("c:{}", c.id)) { continue; } // its apps would go silent
             for a in &c.apps { want.insert(a.exe.clone(), id.clone()); }
         }
         self.router.set_desired(want);
+    }
+
+    /// Our cables are shown in Windows under the name of the channel or output they carry.
+    fn sync_names(&mut self) {
+        let strips = self.cfg.channels.iter().map(|c| (&c.cable, &c.name)).chain(self.cfg.mixes.iter().map(|m| (&m.cable, &m.name)));
+        let want: Vec<(String, String)> = strips.filter_map(|(cb, name)| Some((cb.as_ref()?, name.trim()))).filter(|(_, name)| !name.is_empty())
+            .flat_map(|(cb, name)| [&cb.play, &cb.rec].into_iter().flatten().map(|id| (id.clone(), name.to_string())).collect::<Vec<_>>()).collect();
+        if want != self.named { self.named = want.clone(); let _ = self.names_tx.send(want); }
     }
 
     /// Honour Windows "Animation effects = off" (re-checked every couple of seconds).
@@ -717,11 +776,14 @@ impl App {
         std::thread::spawn(move || { let _ = tx.send(plugin::scan(&dirs)); ctx.request_repaint(); });
     }
 
-    /// Is this device named by a strip? A strip on "default" may follow any device that is not one of our cables.
-    fn uses_device(&self, name: &str) -> bool {
-        let n = name.to_lowercase();
-        self.cfg.channels.iter().map(|c| &c.device).chain(self.cfg.mixes.iter().map(|m| &m.device))
-            .any(|d| match d { Some(d) => n.contains(&d.to_lowercase()), None => !name.contains("MicLink") && !name.contains("Virtual Audio") })
+    /// Does a strip play or record on this device? One on "default" may follow any device that is not a virtual one,
+    /// and a cable that was away may come back as a new device.
+    fn uses_device(&self, id: &str, name: &str) -> bool {
+        let (n, ours, foreign) = (name.to_lowercase(), name.contains("MicLink"), name.contains("Virtual Audio"));
+        let waiting = |key: String| ours && self.unavailable.contains(&key);
+        let named = |d: &Option<String>| match d { Some(d) => d.eq_ignore_ascii_case(id) || n.contains(&d.to_lowercase()), None => !ours && !foreign };
+        self.cfg.channels.iter().any(|c| named(&c.device) || c.cable.is_some() && waiting(format!("c:{}", c.id)))
+            || self.cfg.mixes.iter().any(|m| named(&m.device) || m.cable.is_some() && waiting(format!("m:{}", m.id)))
     }
 
     /// Results of small background tasks: plugin scan, folder picker, device list.
@@ -734,19 +796,20 @@ impl App {
                 Err(_) => {}
             }
         }
-        if let Some((i, o)) = self.devs_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        if let Some(list) = self.devs_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.devs_rx = None;
+            (self.in_names, self.out_names) = device_names(&list);
+            let now: HashMap<String, String> = list.into_iter().map(|d| (d.id, d.name)).collect();
+            let before = std::mem::replace(&mut self.devs, now);
             // something was plugged in or out: strips waiting for a device may work now, others may have lost theirs
-            let before: HashSet<String> = self.in_names.iter().chain(&self.out_names).cloned().collect();
-            let now: HashSet<String> = i.iter().chain(&o).cloned().collect();
-            if before.symmetric_difference(&now).any(|n| self.uses_device(n)) { self.restart = true; self.retries = 0; }
-            self.in_names = i; self.out_names = o;
+            let mut changed = before.iter().filter(|(id, _)| !self.devs.contains_key(*id)).chain(self.devs.iter().filter(|(id, _)| !before.contains_key(*id)));
+            if changed.any(|(id, name)| self.uses_device(id, name)) { self.restart = true; self.retries = 0; }
         }
         if self.devs_rx.is_none() && self.devs_at.elapsed().as_secs() >= 4 {
             self.devs_at = std::time::Instant::now();
             let (tx, rx) = mpsc::channel();
             self.devs_rx = Some(rx);
-            std::thread::spawn(move || { let _ = tx.send(device_names()); });
+            std::thread::spawn(move || { let _ = tx.send(devices::list().unwrap_or_default()); });
         }
     }
 
@@ -834,6 +897,7 @@ impl eframe::App for App {
         if self.restart { self.restart_engine(); }
         else if self.save && !ctx.input(|i| i.pointer.any_down()) { self.save_config(); }
         if self.router_dirty && self.engine.is_some() { self.update_router(); }
+        self.sync_names();
 
         // whatever is shown to the user as an error is also written down
         if self.error != self.logged_error {
@@ -854,12 +918,15 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if self.clicks.is_empty() { return; }
+        if self.steps.is_empty() { return; }
         ctx.request_repaint();
-        if self.clicks.front().is_some_and(|c| self.born.elapsed().as_millis() >= c.0) {
-            let (_, pos, pressed) = self.clicks.pop_front().unwrap();
-            raw.events.push(egui::Event::PointerMoved(pos));
-            if let Some(pressed) = pressed { raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }); }
+        if self.steps.front().is_some_and(|c| self.born.elapsed().as_millis() >= c.0) {
+            match self.steps.pop_front().unwrap().1 {
+                Step::Move(p) => raw.events.push(egui::Event::PointerMoved(p)),
+                Step::Button(pos, pressed) => { raw.events.push(egui::Event::PointerMoved(pos)); raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }); }
+                Step::Text(t) => raw.events.push(egui::Event::Text(t)),
+                Step::Drop(f) => raw.dropped_files.push(Arc::new(DroppedByTest(f))),
+            }
         }
     }
 
