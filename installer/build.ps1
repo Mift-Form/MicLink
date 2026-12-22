@@ -24,7 +24,9 @@ if (-not (Test-Path $vcDir)) { Expand-Archive (Join-Path $vendor $pkgs[1].file) 
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 if ($cargoHome -notmatch ' ') {
   if (-not $env:RUSTFLAGS) { $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo" }
-  if (-not $env:CL) { $env:CL = "/d1trimfile:$cargoHome\" }
+  # some C code is built through its short 8.3 path
+  $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($cargoHome).ShortPath
+  if (-not $env:CL) { $env:CL = "/d1trimfile:$cargoHome\ /d1trimfile:$short\" }
 }
 Push-Location $root; cargo build --release -p miclink-app -p miclink-cli; if ($LASTEXITCODE) { throw "cargo failed" }; Pop-Location
 
