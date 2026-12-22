@@ -59,6 +59,9 @@ pub struct ChannelCfg {
     /// Colour of the channel, fixed once channels are reordered so that it moves with its channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hue: Option<u8>,
+    /// Carries the sounds of the soundboard instead of a device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soundboard: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,8 +185,11 @@ fn d_gate_release() -> f32 { 150.0 }
 
 impl ChannelCfg {
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
-        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], fx_on: vec![], cable: None, apps: vec![], pending: false, hue: None }
+        ChannelCfg { id: id.into(), name: name.into(), kind: SourceKind::Capture, device: None, volume: 1.0, muted: false, fx: vec![], fx_on: vec![], cable: None, apps: vec![], pending: false, hue: None, soundboard: false }
     }
+    /// The channel of the soundboard. It names a device that does not exist: older versions leave it out, where without
+    /// one they would open the default microphone.
+    pub fn soundboard() -> Self { ChannelCfg { soundboard: true, device: Some("MicLink Soundboard".into()), ..ChannelCfg::new("soundboard", "Soundboard") } }
 }
 
 impl MixCfg {

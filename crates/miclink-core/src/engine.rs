@@ -1,5 +1,6 @@
 //! Audio engine: capture channels -> per-channel FX -> (channel x mix) crosspoint gains -> mix FX -> output device,
-//! plus an optional monitor ("listening to <mix> on <device>").
+//! plus an optional monitor ("listening to <mix> on <device>"). The soundboard is a channel without a device: a thread
+//! of ours plays the part of its callback.
 //!
 //! Each device runs on its own WASAPI clock. A channel's callback pushes processed stereo audio into one
 //! lock-free ring per route; the mix callback pulls through a `DriftReader` (adaptive resampler). Plugins run in
@@ -12,6 +13,7 @@ use crate::devices;
 use crate::dsp::{build_effect, flush_denormals, placeholder, Effect};
 use crate::plugin::{lock, Handle};
 use crate::resample::DriftReader;
+use crate::soundboard;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -87,7 +89,7 @@ pub struct EngineHandle {
 }
 
 struct Opened {
-    ins: Vec<(cpal::Device, u32, u16, String)>,  // device, rate, channels, id
+    ins: Vec<(Option<cpal::Device>, u32, u16, String)>,  // device (none: the soundboard), rate, channels, id
     outs: Vec<(cpal::Device, u32, u16, String)>,
     mon: Option<(cpal::Device, u32, u16)>,
 }
@@ -96,13 +98,14 @@ struct Opened {
 fn open_devices(cfg: &mut Config, failures: &mut Vec<String>) -> anyhow::Result<Opened> {
     let mut ins = vec![];
     let mut open_in = |c: &ChannelCfg| -> anyhow::Result<()> {
+        if c.soundboard { ins.push((None, soundboard::RATE, 2, String::new())); return Ok(()); }
         let (dev, sc) = match c.kind {
             SourceKind::Capture => { let d = devices::find(c.device.as_deref(), false)?; let s = d.default_input_config()?; (d, s) }
             SourceKind::Loopback => { let d = devices::find(c.device.as_deref(), true)?; let s = d.default_output_config()?; (d, s) }
         };
         anyhow::ensure!(sc.sample_format() == cpal::SampleFormat::F32, "channel '{}': device format {:?} not supported yet (need f32)", c.id, sc.sample_format());
         let id = devices::id_of(&dev);
-        ins.push((dev, sc.sample_rate(), sc.channels(), id));
+        ins.push((Some(dev), sc.sample_rate(), sc.channels(), id));
         Ok(())
     };
     cfg.channels.retain(|c| match open_in(c) { Ok(()) => true, Err(e) => { failures.push(format!("{}: {e:#}", c.name)); false } });
@@ -179,7 +182,7 @@ impl Engine {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<String>, String>>();
         before_streams();
         let sh = shared.clone();
-        // cpal streams live and die on this thread.
+        // cpal streams (and the soundboard's thread) live and die on this thread.
         let join = std::thread::Builder::new().name("miclink-engine".into()).spawn(move || {
             match build(&cfg, &sh, op) {
                 Ok((streams, failures)) => {
@@ -339,7 +342,38 @@ fn err_cb(sh: Arc<Shared>, who: String) -> impl FnMut(cpal::Error) + Send + 'sta
 
 struct ChanOut { prod: Producer<f32> }
 
-fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal::Stream>, Vec<String>)> {
+/// Feeds the soundboard into its channel at the pace of the clock, until dropped. Like a microphone it never pauses, so
+/// what reads it never runs dry and the tail of an effect is heard to its end.
+struct Feeder { stop: Arc<AtomicBool>, thread: Option<std::thread::JoinHandle<()>> }
+
+impl Feeder {
+    fn start(mut feed: impl FnMut(&[f32]) + Send + 'static) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = stop.clone();
+        let thread = std::thread::Builder::new().name("soundboard".into()).spawn(move || {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+            unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); }
+            let (t0, mut sent, mut buf) = (std::time::Instant::now(), 0u64, vec![0.0f32; CHUNK * 2]);
+            while !ended.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let due = (t0.elapsed().as_nanos() * soundboard::RATE as u128 / 1_000_000_000) as u64;
+                sent = sent.max(due.saturating_sub(soundboard::RATE as u64 / 10)); // the computer slept: do not catch up
+                while sent < due {
+                    let n = ((due - sent) as usize).min(CHUNK);
+                    let block = &mut buf[..n * 2];
+                    block.fill(0.0);
+                    soundboard::board().render(block);
+                    feed(block);
+                    sent += n as u64;
+                }
+            }
+        })?;
+        Ok(Feeder { stop, thread: Some(thread) })
+    }
+}
+impl Drop for Feeder { fn drop(&mut self) { self.stop.store(true, Relaxed); if let Some(t) = self.thread.take() { let _ = t.join(); } } }
+
+fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<((Vec<cpal::Stream>, Vec<Feeder>), Vec<String>)> {
     let mut failures: Vec<String> = vec![];
     let (ins, outs) = (&op.ins, &op.outs);
 
@@ -376,6 +410,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
     }
 
     let mut streams = vec![];
+    let mut board = None;
 
     for (ci, c) in cfg.channels.iter().enumerate() {
         let mut outs_p = std::mem::take(&mut chan_prods[ci]);
@@ -383,7 +418,7 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
         let sh2 = sh.clone();
         let mut scratch = vec![0.0f32; CHUNK * 2];
         let mut gain_prev = if c.muted { 0.0 } else { c.volume };
-        let cb = move |data: &[f32], _: &cpal::InputCallbackInfo| {
+        let mut feed = move |data: &[f32]| {
             flush_denormals();
             let strip = &sh2.channels[ci];
             for chunk in data.chunks(CHUNK * nch) {
@@ -403,11 +438,12 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
                 }
             }
         };
+        let Some(dev) = &ins[ci].0 else { board = Some(feed); continue };
         let conf: cpal::StreamConfig = match c.kind {
-            SourceKind::Capture => ins[ci].0.default_input_config()?.into(),
-            SourceKind::Loopback => ins[ci].0.default_output_config()?.into(),
+            SourceKind::Capture => dev.default_input_config()?.into(),
+            SourceKind::Loopback => dev.default_output_config()?.into(),
         };
-        match ins[ci].0.build_input_stream(conf, cb, err_cb(sh.clone(), format!("channel '{}'", c.id)), None) {
+        match dev.build_input_stream(conf, move |data: &[f32], _: &cpal::InputCallbackInfo| feed(data), err_cb(sh.clone(), format!("channel '{}'", c.id)), None) {
             Ok(s) => streams.push(s),
             Err(e) => failures.push(format!("channel '{}': cannot open device: {e}", c.id)),
         }
@@ -498,7 +534,8 @@ fn build(cfg: &Config, sh: &Arc<Shared>, op: Opened) -> anyhow::Result<(Vec<cpal
 
     // Start outputs first so they are ready to pull when inputs begin to push.
     for s in streams.iter().rev() { if let Err(e) = s.play() { failures.push(format!("cannot start a stream: {e}")); } }
-    Ok((streams, failures))
+    let feeder = board.and_then(|feed| Feeder::start(feed).map_err(|e| failures.push(format!("soundboard: {e}"))).ok());
+    Ok(((streams, feeder.into_iter().collect()), failures))
 }
 
 /// Run a strip's effects. Others hold the chain for microseconds (adding, switching, looking a plugin up): waiting

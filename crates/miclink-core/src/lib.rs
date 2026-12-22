@@ -13,6 +13,7 @@ pub mod plugin_window;
 pub mod quiet;
 pub mod resample;
 pub mod router;
+pub mod soundboard;
 pub mod update;
 pub mod vst2;
 pub mod vst3;

@@ -13,7 +13,7 @@ fn matches(q: &str, s: &str) -> bool { q.is_empty() || s.to_lowercase().contains
 fn pal_of(ctx: &egui::Context) -> Pal { crate::theme::pal(ctx.theme() == egui::Theme::Dark) }
 
 /// Opaque dialog frame that fades in.
-fn dialog_frame(c: &Pal, t: f32) -> egui::Frame {
+pub fn dialog_frame(c: &Pal, t: f32) -> egui::Frame {
     egui::Frame::new().fill(c.elevated.gamma_multiply(t)).stroke(Stroke::new(1.0, c.tile_border.gamma_multiply(t))).corner_radius(20.0).inner_margin(22.0)
 }
 
@@ -81,6 +81,7 @@ fn search_box(ui: &mut egui::Ui, q: &mut String) {
 
 pub fn draw(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     app.refresh_apps();
+    crate::sounds::draw_add(app, ctx);
     draw_editor(app, ctx, pend);
     draw_popups(app, ctx, pend);
     draw_settings(app, ctx, pend);
@@ -172,6 +173,11 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                 pend.router_dirty = true; pend.live = true; close = true;
             }
         }),
+        Popup::Emoji(pos) => { let above = pos.y > ctx.content_rect().center().y; popup_area(ctx, "popup_emoji", if above { pos - Vec2::new(0.0, 6.0) } else { pos + Vec2::new(0.0, 40.0) }, 308.0, above, |ui| {
+            search_box(ui, &mut app.create_query);
+            ui.add_space(4.0);
+            close |= crate::sounds::emoji_menu(app, ui);
+        }) }
         // above its button, or below it when there is more room there
         Popup::AddEffect(pos) => { let above = pos.y > ctx.content_rect().center().y; popup_area(ctx, "popup_effect", if above { pos } else { pos + Vec2::new(0.0, 52.0) }, 380.0, above, |ui| {
             search_box(ui, &mut app.app_query);
@@ -480,11 +486,12 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let mut add_fx_at: Option<Pos2> = None;
     let mut err: Option<String> = None;
     let mut route_dirty = false;
-    let App { cfg, engine, in_names, out_names, edit_tab, fx_expanded, .. } = &mut *app;
+    let App { cfg, engine, in_names, out_names, edit_tab, fx_expanded, sounds, page, .. } = &mut *app;
     let is_category = matches!(t, Target::Channel(i) if cfg.channels[i].cable.is_some() || cfg.channels[i].pending);
-    let first_tab = match t { Target::Channel(_) if is_category => "Apps", Target::Channel(_) => "Source", Target::Mix(_) | Target::Cell(..) => "Device" };
+    let is_board = matches!(t, Target::Channel(i) if cfg.channels[i].soundboard);
+    let first_tab = match t { Target::Channel(_) if is_board => "Sounds", Target::Channel(_) if is_category => "Apps", Target::Channel(_) => "Source", Target::Mix(_) | Target::Cell(..) => "Device" };
     let (hue, glyph, kind_text) = match t {
-        Target::Channel(i) => (tile_hue(cfg.channel_hues()[i] as usize, dark), if is_category { Glyph::Apps } else if cfg.channels[i].kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic }, if is_category { "Category" } else { "Input" }),
+        Target::Channel(i) => (tile_hue(cfg.channel_hues()[i] as usize, dark), if is_board { Glyph::Wave } else if is_category { Glyph::Apps } else if cfg.channels[i].kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic }, if is_board { "Soundboard" } else if is_category { "Category" } else { "Input" }),
         Target::Mix(i) | Target::Cell(_, i) => (c.text, if cfg.mixes[i].cable.is_some() { Glyph::Apps } else { Glyph::Headphones }, if cfg.mixes[i].cable.is_some() { "Virtual output" } else { "Output" }),
     };
     let ink = if matches!(t, Target::Mix(_) | Target::Cell(..)) { c.bg } else { Color32::from_rgb(0x1B, 0x1B, 0x1B) };
@@ -531,6 +538,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                         return;
                     }
                     match t {
+                        Target::Channel(_) if is_board => if crate::sounds::channel_tab(ui, sounds) { *page = crate::Page::Soundboard; close = true; },
                         Target::Channel(i) if is_category => {
                             let ch = &mut cfg.channels[i];
                             if ch.apps.is_empty() { caption(ui, "No apps yet. Add apps and their sound plays in this channel."); }

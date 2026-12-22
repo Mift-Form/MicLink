@@ -126,7 +126,7 @@ pub fn setup(ctx: &egui::Context) {
 // ---------------------------------------------------------------- glyphs (drawn)
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Glyph { ChevronUp, Apps, Trash, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Chevron, Window, Folder, Flow }
+pub enum Glyph { ChevronUp, Apps, Trash, Speaker, SpeakerOff, Plus, Close, Mic, Monitor, Headphones, Bars, Gear, Mixer, Chevron, Window, Folder, Flow, Wave, Stop, Play, Pencil, Shuffle, Note, Grip, Upload }
 
 fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: f32) {
     let at = |x: f32, y: f32| Pos2::new(c.x + x * scale, c.y + y * scale);
@@ -196,6 +196,37 @@ fn paint_glyph(painter: &egui::Painter, c: Pos2, g: Glyph, col: Color32, scale: 
         Glyph::Window => {
             painter.rect_stroke(Rect::from_min_max(at(-7.5, -6.0), at(7.5, 6.5)), 2.0, st, egui::StrokeKind::Middle);
             painter.line_segment([at(-7.5, -2.5), at(7.5, -2.5)], st);
+        }
+        Glyph::Wave => {
+            for (i, h) in [2.0f32, 5.0, 8.0, 3.5, 6.5, 4.0, 1.5].iter().enumerate() {
+                let x = -7.5 + i as f32 * 2.5;
+                painter.line_segment([at(x, -h), at(x, *h)], Stroke::new(1.4 * scale.max(0.9), col));
+            }
+        }
+        Glyph::Stop => { painter.rect_stroke(Rect::from_min_max(at(-5.0, -5.0), at(5.0, 5.0)), 1.5, st, egui::StrokeKind::Middle); }
+        Glyph::Play => { painter.add(egui::Shape::closed_line(vec![at(-4.0, -6.0), at(6.0, 0.0), at(-4.0, 6.0)], st)); }
+        Glyph::Pencil => {
+            painter.add(egui::Shape::closed_line(vec![at(-6.5, 6.5), at(-5.5, 2.5), at(3.5, -6.5), at(6.5, -3.5), at(-2.5, 5.5)], st));
+            painter.line_segment([at(1.2, -4.2), at(4.2, -1.2)], st);
+        }
+        Glyph::Shuffle => {
+            painter.add(egui::Shape::line(vec![at(-7.0, -4.0), at(-3.5, -4.0), at(2.0, 4.0), at(6.0, 4.0)], st));
+            painter.line_segment([at(-7.0, 4.0), at(-3.5, 4.0)], st);
+            painter.line_segment([at(-3.5, 4.0), at(-1.8, 1.6)], st);
+            painter.line_segment([at(0.4, -1.6), at(2.0, -4.0)], st);
+            painter.line_segment([at(2.0, -4.0), at(6.0, -4.0)], st);
+            for y in [-4.0, 4.0] { painter.add(egui::Shape::line(vec![at(4.5, y - 2.5), at(7.0, y), at(4.5, y + 2.5)], st)); }
+        }
+        Glyph::Note => {
+            painter.circle_stroke(at(-4.0, 5.0), 2.4 * scale, st);
+            painter.circle_stroke(at(4.5, 3.5), 2.4 * scale, st);
+            painter.add(egui::Shape::line(vec![at(-1.6, 5.0), at(-1.6, -5.0), at(6.9, -6.5), at(6.9, 3.5)], st));
+        }
+        Glyph::Grip => { for x in [-2.5, 2.5] { for y in [-4.5, 0.0, 4.5] { painter.circle_filled(at(x, y), 1.2 * scale, col); } } }
+        Glyph::Upload => {
+            painter.line_segment([at(0.0, 4.0), at(0.0, -7.0)], st);
+            painter.add(egui::Shape::line(vec![at(-4.0, -3.0), at(0.0, -7.0), at(4.0, -3.0)], st));
+            painter.add(egui::Shape::line(vec![at(-7.0, 3.0), at(-7.0, 7.0), at(7.0, 7.0), at(7.0, 3.0)], st));
         }
         Glyph::Flow => {
             painter.add(egui::Shape::line(vec![at(5.5, -5.0), at(1.0, -5.0), at(-2.5, 0.0), at(1.0, 5.0), at(5.5, 5.0)], st));
@@ -457,8 +488,15 @@ pub fn param_row(ui: &mut egui::Ui, label: &str, t: &mut f32, value: &str, color
     if elided { ui.interact(Rect::from_min_size(row.min, Vec2::new(LABEL, row.height())), ui.next_auto_id().with("name"), Sense::hover()).on_hover_text(label); }
 
     let rect = Rect::from_min_max(Pos2::new(row.left() + LABEL, row.top()), Pos2::new(row.right() - VALUE - 8.0, row.bottom()));
-    let resp = ui.interact(rect, ui.next_auto_id().with(label), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let id = ui.next_auto_id().with(label);
     ui.skip_ahead_auto_ids(1);
+    slide_bar(ui, rect, id, t, color, steps)
+}
+
+/// A thin slider filling `rect`, `t` from 0 to 1.
+fn slide_bar(ui: &mut egui::Ui, rect: Rect, id: egui::Id, t: &mut f32, color: Color32, steps: i32) -> bool {
+    let c = p(ui);
+    let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let (x0, x1) = (rect.left() + 8.0, rect.right() - 8.0);
     let snap = |x: f32| if steps > 0 { (x * steps as f32).round() / steps as f32 } else { x }.clamp(0.0, 1.0);
     let mut n = *t;
@@ -478,6 +516,30 @@ pub fn param_row(ui: &mut egui::Ui, label: &str, t: &mut f32, value: &str, color
     ui.painter().circle_filled(Pos2::new(tx, cy), 3.0, c.card);
     if resp.has_focus() { ui.painter().rect_stroke(rect, 6.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Outside); }
     changed
+}
+
+/// The same slider without name and value.
+pub fn slider(ui: &mut egui::Ui, width: f32, t: &mut f32, color: Color32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
+    slide_bar(ui, rect, resp.id.with("bar"), t, color, 0)
+}
+
+/// Button with a glyph and a label, at least `width` wide, content centred. `strong` is for the one main action.
+pub fn text_button(ui: &mut egui::Ui, g: Option<Glyph>, label: &str, width: f32, strong: bool, ink: Option<Color32>) -> egui::Response {
+    let c = p(ui);
+    let ink = ink.unwrap_or(if strong { c.bg } else { c.text });
+    let text = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.0), ink);
+    let content = text.size().x + if g.is_some() { 24.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new((content + 28.0).max(width), 34.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hv = ease(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
+    let (rest, over) = if strong { (c.text, lerp_color(c.text, c.muted, 0.35)) } else { (c.raised, lerp_color(c.raised, c.track, 0.7)) };
+    ui.painter().rect_filled(rect, 9.0, lerp_color(rest, over, hv));
+    if resp.has_focus() { ui.painter().rect_stroke(rect, 9.0, Stroke::new(2.0, c.accent), egui::StrokeKind::Outside); }
+    let mut x = rect.center().x - content / 2.0;
+    if let Some(g) = g { paint_glyph(ui.painter(), Pos2::new(x + 8.0, rect.center().y), g, ink, 0.85); x += 24.0; }
+    ui.painter().galley(Pos2::new(x, rect.center().y - text.size().y / 2.0), text, ink);
+    resp
 }
 
 /// Draw a texture (app icon) filling `rect`.

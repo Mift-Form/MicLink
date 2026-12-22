@@ -59,7 +59,7 @@ fn sidebar(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
     ui.add_space(10.0);
     sidebar_title(ui, "Tools");
     ui.add_space(4.0);
-    for (page, glyph, label) in [(Page::Mixer, Glyph::Mixer, "Mixer"), (Page::Flow, Glyph::Flow, "Audio Flow")] {
+    for (page, glyph, label) in [(Page::Mixer, Glyph::Mixer, "Mixer"), (Page::Flow, Glyph::Flow, "Audio Flow"), (Page::Soundboard, Glyph::Wave, "Soundboard")] {
         if nav_item(ui, glyph, label, app.page == page).clicked() && app.page != page { app.page = page; app.popup = None; app.edit_open = None; app.flow_pick = None; }
     }
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -173,14 +173,15 @@ fn matrix(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
         grow(ui, Vec2::new(row_w, TILE_H), Vec2::new(1.0, t_in), Vec2::new(0.0, dy), held.is_some(), |ui| {
             if held.is_some() { if let Some(at) = pointer { ui.scroll_to_rect(Rect::from_min_size(Pos2::new(at.x, ui.max_rect().top()), Vec2::new(1.0, TILE_H)), None); } }
             let hue = tile_hue(hues[ci] as usize, dark);
-            let App { cfg, engine, levels, unavailable, drag, .. } = &mut *app;
+            let App { cfg, engine, levels, unavailable, drag, sounds, .. } = &mut *app;
             let level = levels.get(&format!("channel:{}", cfg.channels[ci].id)).copied().unwrap_or_default();
             let glow = level.glow();
             {
                 let c0 = &mut cfg.channels[ci];
                 let gone = unavailable.contains(&format!("c:{}", c0.id));
-                let glyph = if c0.cable.is_some() || c0.pending { Glyph::Apps } else if c0.kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic };
+                let glyph = if c0.soundboard { Glyph::Wave } else if c0.cable.is_some() || c0.pending { Glyph::Apps } else if c0.kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic };
                 let sub = if gone { "Unavailable".to_string() }
+                    else if c0.soundboard { crate::sounds::count_text(sounds.lib.sounds.len()) }
                     else if c0.cable.is_some() { match c0.apps.len() { 0 => "No apps".to_string(), 1 => c0.apps[0].name.clone(), n => format!("{n} apps") } }
                     else { crate::short_name(&c0.device.clone().unwrap_or_else(|| "Default".into())) };
                 let (bg, ()) = tile(ui, Vec2::new(LABEL_W, TILE_H), c.tile, glow, egui::Id::unique(("chrow", &c0.id)), |ui, _| {
@@ -288,7 +289,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui, pend: &mut Pending) {
         let main = Rect::from_min_max(Pos2::new(full.left() + SIDEBAR_W + 24.0, body_top + 18.0), Pos2::new(full.right() - 24.0, full.bottom() - 12.0));
         if !ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false)) { ui.painter().rect_stroke(full, 0.0, egui::Stroke::new(1.0, c.tile_border), egui::StrokeKind::Inside); }
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
-            if app.page == Page::Flow { return crate::flow::draw(app, ui); }
+            match app.page { Page::Flow => return crate::flow::draw(app, ui), Page::Soundboard => return crate::sounds::draw(app, ui, pend), Page::Mixer => {} }
             crate::theme::page_title(ui, "Mixer", None);
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| matrix(app, ui, pend));
             if app.drag.is_some() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }

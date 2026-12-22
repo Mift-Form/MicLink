@@ -31,12 +31,14 @@ fn graph(app: &mut App, ctx: &egui::Context, dark: bool) -> (Vec<Node>, Vec<Edge
     let (mut chans, mut mixes) = (vec![], vec![]);
     for (i, c) in cfg.channels.iter().enumerate() {
         let category = c.cable.is_some() || c.pending;
-        let glyph = if category { Glyph::Apps } else if c.kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic };
+        let glyph = if c.soundboard { Glyph::Wave } else if category { Glyph::Apps } else if c.kind == SourceKind::Loopback { Glyph::Monitor } else { Glyph::Mic };
         let first = nodes.len();
         let input = |key: String, name: String, sub: &str, icon, glyph| Node { col: 0, key: format!("in:{key}"), name, sub: sub.into(), icon, glyph, fill: None, off: false };
         if category {
             for (a, icon) in c.apps.iter().zip(&icons[i]) { nodes.push(input(format!("{}:{}", c.id, a.exe), a.name.clone(), "App", *icon, Glyph::Apps)); }
             if c.apps.is_empty() { nodes.push(input(c.id.clone(), "Empty".into(), "No apps", None, Glyph::Speaker)); }
+        } else if c.soundboard {
+            nodes.push(input(c.id.clone(), "Sounds".into(), &crate::sounds::count_text(app.sounds.lib.sounds.len()), None, Glyph::Wave));
         } else {
             let name = c.device.clone().map(|d| app.device_name(&d)).unwrap_or_else(|| "Default microphone".into());
             nodes.push(input(c.id.clone(), name, "Device", None, glyph));

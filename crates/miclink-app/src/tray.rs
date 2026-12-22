@@ -1,22 +1,28 @@
 //! The icon next to the clock. MicLink keeps running there when its window is closed: a click opens the window
-//! again, the menu quits. It lives on its own thread, so it answers even while the window is hidden.
+//! again, the menu quits. It lives on its own thread, so it answers even while the window is hidden; that is also why
+//! the keyboard shortcuts of the soundboard arrive here.
+use miclink_core::soundboard::{board, Keys};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONDATAW_0, NOTIFYICON_VERSION_4};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub enum Event { /// the user wants to see the window
-    Show, Quit, /// Windows is shutting down, or an installer wants the program gone
+    Show, Quit, /// a sound was played with its shortcut
+    Played, /// Windows is shutting down, or an installer wants the program gone
     EndSession }
 
 const CLASS: PCWSTR = w!("MicLink.Tray");
 const FROM_ICON: u32 = WM_APP + 1;
 const SHOW: u32 = WM_APP + 2;
 const QUIT: u32 = WM_APP + 3;
+const KEYS: u32 = WM_APP + 4;
 const OPEN_ITEM: usize = 1;
 const QUIT_ITEM: usize = 2;
 
@@ -24,6 +30,40 @@ static HANDLER: OnceLock<Box<dyn Fn(Event) + Send + Sync>> = OnceLock::new();
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static KEYS_PAUSED: AtomicBool = AtomicBool::new(false);
+static SHORTCUTS: Mutex<Shortcuts> = Mutex::new(Shortcuts { wanted: vec![], registered: 0, refused: None });
+
+struct Shortcuts { /// the position in this list is the id Windows knows a shortcut by
+    wanted: Vec<(Keys, String)>, registered: usize, /// sounds whose shortcut belongs to another program
+    refused: Option<HashSet<String>> }
+fn shortcuts() -> std::sync::MutexGuard<'static, Shortcuts> { SHORTCUTS.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// The keys that play a sound (by its id) from now on, in every program.
+pub fn set_shortcuts(list: Vec<(Keys, String)>) {
+    shortcuts().wanted = list;
+    let hwnd = WINDOW.load(Relaxed);
+    if hwnd != 0 { unsafe { let _ = PostMessageW(Some(HWND(hwnd as *mut _)), KEYS, WPARAM(0), LPARAM(0)); } }
+}
+/// Another program has the shortcut of this sound.
+pub fn is_refused(sound: &str) -> bool { shortcuts().refused.as_ref().is_some_and(|r| r.contains(sound)) }
+/// No sounds while the user is choosing a shortcut.
+pub fn pause_shortcuts(on: bool) { KEYS_PAUSED.store(on, Relaxed); }
+
+/// Shortcuts belong to the window that registers them, so this runs on its thread.
+unsafe fn register_keys(hwnd: HWND) {
+    let mut s = shortcuts();
+    for i in 0..s.registered { unsafe { let _ = UnregisterHotKey(Some(hwnd), i as i32); } }
+    let refused = s.wanted.iter().enumerate().filter(|(i, (k, _))| unsafe { RegisterHotKey(Some(hwnd), *i as i32, HOT_KEY_MODIFIERS(k.mods as u32) | MOD_NOREPEAT, k.key as u32) }.is_err()).map(|(_, (_, id))| id.clone()).collect();
+    s.registered = s.wanted.len();
+    s.refused = Some(refused);
+}
+
+fn play_shortcut(index: usize) {
+    if KEYS_PAUSED.load(Relaxed) { return; }
+    let Some(id) = shortcuts().wanted.get(index).map(|w| w.1.clone()) else { return };
+    board().trigger(&id);
+    tell(Event::Played);
+}
 
 /// A test run has its own name, so it never talks to the copy the user is running.
 fn title() -> PCWSTR { if std::env::var_os("MICLINK_CONFIG").is_some() { w!("MicLink test") } else { w!("MicLink") } }
@@ -73,6 +113,8 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             FROM_ICON => match (lp.0 & 0xFFFF) as u32 { NIN_SELECT | NIN_KEYSELECT => tell(Event::Show), WM_CONTEXTMENU => menu(hwnd), _ => {} },
             SHOW => tell(Event::Show),
             QUIT => tell(Event::Quit),
+            KEYS => register_keys(hwnd),
+            WM_HOTKEY => play_shortcut(wp.0),
             WM_QUERYENDSESSION => return LRESULT(1),
             WM_ENDSESSION => if wp.0 != 0 { tell(Event::EndSession) },
             // Explorer started (again): its icons are gone
@@ -96,6 +138,7 @@ pub fn start(on: impl Fn(Event) + Send + Sync + 'static) {
         let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, title(), WS_POPUP, 0, 0, 0, 0, None, None, Some(module), None) else { return };
         WINDOW.store(hwnd.0 as isize, Relaxed);
         add_icon(hwnd);
+        register_keys(hwnd); // asked for before the window was there
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
     });

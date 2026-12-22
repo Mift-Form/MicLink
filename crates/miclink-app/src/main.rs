@@ -2,7 +2,11 @@
 //! MicLink standalone: mixer matrix (inputs as rows x outputs as columns) wired to the real engine.
 //! Categories (virtual channels) own a virtual cable that is created when you add them and removed with them.
 mod dialogs;
+mod emoji;
 mod flow;
+mod keys;
+mod pictures;
+mod sounds;
 mod system;
 mod theme;
 mod tray;
@@ -39,11 +43,11 @@ impl Level {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Page { Mixer, Flow }
+pub enum Page { Mixer, Flow, Soundboard }
 
 /// A small floating menu anchored at a point (create channel, create output, add app).
 #[derive(Clone, Copy, PartialEq)]
-pub enum Popup { Channel(egui::Pos2), Output(egui::Pos2), AddApp(egui::Pos2), AddEffect(egui::Pos2) }
+pub enum Popup { Channel(egui::Pos2), Output(egui::Pos2), AddApp(egui::Pos2), AddEffect(egui::Pos2), Emoji(egui::Pos2) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Target { Channel(usize), Mix(usize), /// One crosspoint of the table: (input row, output column).
@@ -70,6 +74,9 @@ pub enum JobDone {
     Cables(Vec<Cable>),
     /// A plugin finished its safety check and loaded (or not).
     Plugin { token: u64, path: String, fx: Result<Box<dyn Effect>, String> },
+    /// The audio of a sound was read and copied: (our file, what it was called).
+    Sound { id: String, new: bool, file: Result<(String, String), String> },
+    SoundImage { id: String, file: Result<String, String> },
 }
 
 /// Things the UI asks for during a frame; applied after drawing.
@@ -110,6 +117,8 @@ pub struct App {
     pub page: Page,
     /// Audio Flow: the node whose paths are shown.
     pub flow_pick: Option<String>,
+    pub sounds: sounds::Sounds,
+    pub pictures: pictures::Pictures,
     pub drag: Option<Drag>,
     ctx: egui::Context,
     pub cfg: Config,
@@ -310,8 +319,9 @@ impl App {
             let _ = tray_tx.send(e);
             ctx.request_repaint();
         });
+        let (sounds, sounds_err) = sounds::Sounds::open(&path);
         let mut app = App {
-            page: Page::Mixer, flow_pick: None,
+            page: Page::Mixer, flow_pick: None, sounds, pictures: pictures::Pictures::start(cc.egui_ctx.clone()),
             ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, levels: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs: devs.into_iter().map(|d| (d.id, d.name)).collect(), devs_rx: None, names_tx: spawn_namer(), named: vec![], devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
             upd, upd_check, router, tray_rx, hidden: false, quitting: false, pointer_gone: false, router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
@@ -323,7 +333,7 @@ impl App {
         app.restart_engine();
         // started into the tray: never drawn, so eframe does not show it either
         if std::env::args().any(|a| a == "--tray") { if let Some(w) = cc.winit_window() { w.set_minimized(true); w.set_visible(false); app.hidden = true; } }
-        if load_err.is_some() { app.error = load_err; }
+        if let Some(e) = load_err.or(sounds_err) { app.error = Some(e); }
         match std::env::var("MICLINK_PREVIEW").as_deref() {
             Ok("channel") => app.popup = Some(Popup::Channel(egui::pos2(252.0, 330.0))),
             Ok("output") => app.popup = Some(Popup::Output(egui::pos2(800.0, 150.0))),
@@ -341,6 +351,7 @@ impl App {
             Ok("addfx") => { app.edit_open = Some(Target::Channel(1)); app.edit_tab = 1; app.popup = Some(Popup::AddEffect(egui::pos2(602.0, 215.0))); }
             Ok("settings") => app.settings_open = true,
             Ok("flow") => app.page = Page::Flow,
+            Ok("soundboard") => app.page = Page::Soundboard,
             Ok("stress") => app.stress = Some((std::time::Instant::now(), 0)),
             Ok("selftest") => {
                 app.selftest = Some(std::time::Instant::now());
@@ -387,6 +398,7 @@ impl App {
                     for c in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] { ctx.send_viewport_cmd(c); }
                     ctx.request_repaint();
                 }
+                tray::Event::Played => {} // woken up: `poll_sounds` sees to it
                 tray::Event::Quit | tray::Event::EndSession => self.quit(),
             }
         }
@@ -529,6 +541,8 @@ impl App {
                     }
                 }
                 JobDone::Plugin { token, path, fx } => self.plugin_loaded(token, path, fx),
+                JobDone::Sound { id, new, file } => self.sound_ready(id, new, file),
+                JobDone::SoundImage { id, file } => self.sound_image_ready(id, file),
                 JobDone::Cables(list) => self.drop_stale_cables(list),
                 JobDone::Removed(r) => if let Err(e) = r { self.error = Some(e); },
             }
@@ -601,6 +615,7 @@ impl App {
             let mut unavailable = HashSet::new();
             ecfg.channels.retain(|c| {
                 if c.pending { return false; } // cable still being created
+                if c.soundboard { return true; }
                 let ok = devices::find(c.device.as_deref(), c.kind == SourceKind::Loopback).is_ok();
                 if !ok { unavailable.insert(format!("c:{}", c.id)); }
                 ok
@@ -955,6 +970,7 @@ impl eframe::App for App {
         self.poll_windows();
         self.poll_meters();
         self.poll_rebuild();
+        self.poll_sounds(ctx, hidden);
         if self.rebuild.is_none() && self.engine.as_ref().is_some_and(|h| h.device_lost()) { self.restart = true; self.retries = 0; }
         self.run_stress();
         for n in plugin::take_notices().into_iter().chain(self.router.take_notices()) { self.error = Some(n); }
@@ -983,6 +999,7 @@ impl eframe::App for App {
         let installed = self.upd.lock().unwrap().1.take();
         if installed.is_some() {
             self.save_config();
+            self.close_sounds();
             self.router.release_all();
             if let Some(h) = self.engine.take() { h.stop(); }
             tray::remove();
@@ -1003,7 +1020,10 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // the pointer was over the close button when the window went away
         if std::mem::take(&mut self.pointer_gone) { raw.events.push(egui::Event::PointerGone); }
+        // the keys of a shortcut being chosen are not typed into the page
+        if self.sounds.is_capturing() { raw.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_))); }
         if self.steps.is_empty() { return; }
+        raw.focused = true; // a window under test is behind the user's own
         ctx.request_repaint();
         if self.steps.front().is_some_and(|c| self.born.elapsed().as_millis() >= c.0) {
             match self.steps.pop_front().unwrap().1 {
@@ -1020,6 +1040,7 @@ impl eframe::App for App {
         // apps routed into a category would go silent without us: put them back on the default output
         self.router.release_all();
         self.save_config();
+        self.close_sounds();
         // a cable removed a moment ago whose clean-up had not started yet
         if !self.dead_cables.is_empty() { if let Some(h) = &self.engine { h.stop(); } for s in std::mem::take(&mut self.dead_cables) { let _ = miclink_core::cables::remove(&s); } }
     }
