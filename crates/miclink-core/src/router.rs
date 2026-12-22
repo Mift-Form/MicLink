@@ -24,6 +24,8 @@ struct State {
     /// executable -> recent times it was moved away from its cable
     moved: HashMap<String, Vec<Instant>>,
     warned: HashMap<String, Instant>,
+    /// pid -> when Windows last refused it (helper processes of browsers have no sound of their own)
+    refused: HashMap<u32, Instant>,
     errors: Vec<String>,
     notices: Vec<String>,
 }
@@ -38,11 +40,12 @@ fn on_device(pid: u32, device: &str) -> Option<bool> {
 }
 
 fn tick(state: &Mutex<State>) {
-    let (desired, applied) = { let s = state.lock().unwrap(); (s.desired.clone(), s.applied.clone()) };
+    let (desired, applied, mut refused) = { let s = state.lock().unwrap(); (s.desired.clone(), s.applied.clone(), s.refused.clone()) };
     let procs = crate::policy::process_map();
     let alive = |pid: u32| procs.values().any(|v| v.contains(&pid));
     let mut new_applied = applied.clone();
     let (mut errors, mut routed, mut taken) = (vec![], HashMap::<&str, usize>::new(), vec![]);
+    refused.retain(|pid, at| at.elapsed() < Duration::from_secs(20) && alive(*pid));
     // release what is no longer wanted
     for (pid, a) in &applied {
         if desired.get(&a.exe) != Some(&a.device) {
@@ -52,7 +55,9 @@ fn tick(state: &Mutex<State>) {
     }
     // route what is wanted
     for (exe, device) in &desired {
+        let mut why = None;
         for &pid in procs.get(exe).into_iter().flatten() {
+            if refused.contains_key(&pid) { continue; }
             let had = new_applied.get(&pid).filter(|a| a.device == *device).map(|a| a.checkable);
             if let Some(checkable) = had {
                 if !checkable || on_device(pid, device) != Some(false) { continue; }
@@ -63,13 +68,16 @@ fn tick(state: &Mutex<State>) {
                     new_applied.insert(pid, Applied { exe: exe.clone(), device: device.clone(), checkable: on_device(pid, device) == Some(true) });
                     if had.is_none() { *routed.entry(exe).or_default() += 1; }
                 }
-                Err(e) => errors.push(format!("cannot route {exe}: {e}")),
+                Err(e) => { refused.insert(pid, Instant::now()); why = Some(e); }
             }
         }
+        // some of its processes took it: the others have nothing to do with sound
+        if let Some(e) = why { if !new_applied.values().any(|a| a.exe == *exe) { errors.push(format!("cannot route {exe}: {e}")); } }
     }
     for (exe, n) in routed { logfile::line(format!("routed {exe} ({n} processes) to its category's cable")); }
     let mut s = state.lock().unwrap();
     s.applied = new_applied;
+    s.refused = refused;
     for exe in taken {
         let times = s.moved.entry(exe.clone()).or_default();
         times.retain(|t| t.elapsed() < Duration::from_secs(60));

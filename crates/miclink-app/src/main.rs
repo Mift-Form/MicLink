@@ -4,6 +4,7 @@
 mod dialogs;
 mod system;
 mod theme;
+mod tray;
 mod views;
 
 use base64::Engine as _;
@@ -138,7 +139,12 @@ pub struct App {
     pub settings_open: bool,
     pub upd: Arc<Mutex<(String, Option<String>)>>,
     pub upd_check: mpsc::Sender<()>,
-    pub router: Router,
+    pub router: Arc<Router>,
+    tray_rx: mpsc::Receiver<tray::Event>,
+    /// The window is closed; MicLink goes on in the tray.
+    hidden: bool,
+    quitting: bool,
+    pointer_gone: bool,
     pub router_dirty: bool,
     pub jobs_tx: mpsc::Sender<JobDone>,
     pub jobs_rx: mpsc::Receiver<JobDone>,
@@ -288,16 +294,27 @@ impl App {
         spawn_updater(upd.clone(), rx, cfg.auto_update && std::env::var_os("MICLINK_NO_UPDATE").is_none(), cc.egui_ctx.clone());
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([64, 64], include_bytes!("../../../assets/icon_64.rgba")), egui::TextureOptions::LINEAR);
+        let router = Arc::new(Router::start());
+        let (tray_tx, tray_rx) = mpsc::channel();
+        let (ctx, r) = (cc.egui_ctx.clone(), router.clone());
+        tray::start(move |e| {
+            // the window's thread gets no more turns: do what cannot wait and go
+            if matches!(e, tray::Event::EndSession) { r.release_all(); miclink_core::logfile::line("MicLink closed: Windows asked for it"); std::process::exit(0); }
+            let _ = tray_tx.send(e);
+            ctx.request_repaint();
+        });
         let mut app = App {
             ctx: cc.egui_ctx.clone(), cfg, path, engine: None, error: None, engine_error: false, restart: true, save: false, levels: HashMap::new(), xruns: 0, meters_at: std::time::Instant::now(),
             in_names, out_names, plugins: Scan::default(), scan_rx: None, folder_rx: None, windows: vec![], preview_add: None, window_when_ready: None, devs: devs.into_iter().map(|d| (d.id, d.name)).collect(), devs_rx: None, names_tx: spawn_namer(), named: vec![], devs_at: std::time::Instant::now(), autostart: autostart::is_enabled(), edit_open: None, settings_open: false,
-            upd, upd_check, router: Router::start(), router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
+            upd, upd_check, router, tray_rx, hidden: false, quitting: false, pointer_gone: false, router_dirty: true, jobs_tx, jobs_rx, rebuild: None, dead_cables: vec![], unavailable: HashSet::new(),
             create_query: String::new(), app_query: String::new(), apps_active: vec![], apps_running: vec![], apps_refreshed: None, popup: None, edit_tab: 0, selftest: None, stress: None, born: std::time::Instant::now(), steps: scripted_steps(), icons: HashMap::new(), reserved: HashSet::new(), fx_expanded: HashSet::new(), logo, retry_at: None, retries: 0, next_token: 0, loading: vec![],
             sys_check: std::time::Instant::now(), state_check: std::time::Instant::now(), instance: None, logged_error: None, drag: None,
         };
         if std::env::var_os("MICLINK_CONFIG").is_none() { app.reconcile_cables(); }
         app.start_scan();
         app.restart_engine();
+        // started into the tray: never drawn, so eframe does not show it either
+        if std::env::args().any(|a| a == "--tray") { if let Some(w) = cc.winit_window() { w.set_minimized(true); w.set_visible(false); app.hidden = true; } }
         if load_err.is_some() { app.error = load_err; }
         match std::env::var("MICLINK_PREVIEW").as_deref() {
             Ok("channel") => app.popup = Some(Popup::Channel(egui::pos2(252.0, 330.0))),
@@ -339,11 +356,43 @@ impl App {
             2 | 3 | 4 | 5 => self.restart = true,
             6 | 7 => { self.cfg.channels[0].fx_on = vec![step == 7; self.cfg.channels[0].fx.len()]; h.sync_live(&self.cfg); }
             8 | 9 if !self.cfg.channels[0].fx.is_empty() => { self.cfg.channels[0].fx.remove(0); self.cfg.channels[0].fx_on.remove(0); let _ = h.fx_remove(StripKind::Channel, &id, 0); }
-            10 => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            10 => self.quit(),
             _ => {}
         }
         let vals: Vec<_> = live.iter().map(|p| format!("{}={:.2}", p.name, p.params().iter().find(|x| x.steps == 0).map_or(-1.0, |x| x.value))).collect();
         eprintln!("[stress] step {step}: {vals:?}");
+    }
+
+    fn quit(&mut self) {
+        self.quitting = true;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        self.ctx.request_repaint();
+    }
+
+    /// Closing the window only puts it away; the tray icon brings it back.
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(e) = self.tray_rx.try_recv() {
+            match e {
+                tray::Event::Show => {
+                    self.pointer_gone = std::mem::take(&mut self.hidden);
+                    for c in [egui::ViewportCommand::Visible(true), egui::ViewportCommand::Minimized(false), egui::ViewportCommand::Focus] { ctx.send_viewport_cmd(c); }
+                    ctx.request_repaint();
+                }
+                tray::Event::Quit | tray::Event::EndSession => self.quit(),
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && tray::is_shown() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide(ctx);
+        }
+    }
+
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.hidden = true;
+        (self.popup, self.drag) = (None, None);
+        // minimised too: nothing is drawn any more, only `logic` goes on
+        for c in [egui::ViewportCommand::Minimized(true), egui::ViewportCommand::Visible(false)] { ctx.send_viewport_cmd(c); }
+        if self.save { self.save_config(); }
     }
 
     /// Start-up housekeeping: ask (in the background) which cables exist, see `drop_stale_cables`.
@@ -880,12 +929,15 @@ impl eframe::App for App {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Everything that is not drawing. Runs before each frame, and goes on (more slowly) while the window is closed.
+    fn logic(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
+        self.poll_tray(ctx);
         // meters need a steady frame rate only while someone can see them
-        let (hidden, focused) = ctx.input(|i| (i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true), i.focused));
+        let (hidden, focused) = ctx.input(|i| (self.hidden || i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true), i.focused));
         ctx.request_repaint_after(std::time::Duration::from_millis(if hidden { 500 } else if focused { 33 } else { 66 }));
-        self.sync_window_effects(&ctx);
+        // while hidden the input is that of the last frame shown
+        let busy = !hidden && ctx.input(|i| i.pointer.any_down());
+        self.sync_window_effects(ctx);
         self.drain_jobs();
         self.poll_background();
         self.poll_windows();
@@ -897,19 +949,15 @@ impl eframe::App for App {
         if self.engine.is_some() && self.preview_add.is_some() { let fx = self.preview_add.take().unwrap(); self.add_effect_to_target(fx); }
         if self.loading.is_empty() && self.rebuild.is_none() && !self.restart && self.preview_add.is_none() { if let Some((t, i)) = self.window_when_ready.take() { self.open_plugin_window(t, i); } }
         // plugin settings changed by the user are saved shortly after
-        if self.state_check.elapsed().as_secs() >= 3 && !ctx.input(|i| i.pointer.any_down()) {
+        if self.state_check.elapsed().as_secs() >= 3 && !busy {
             self.state_check = std::time::Instant::now();
             if !self.sync_states().is_empty() { self.save = true; }
         }
         if self.selftest.is_some_and(|t| t.elapsed().as_secs() > 18) && !self.cfg.channels.is_empty() { self.selftest = None; self.remove_target(Target::Channel(0)); }
-        let mut pend = Pending { loading_or_rebuilding: !self.loading.is_empty() || self.rebuild.is_some() || self.restart, ..Default::default() };
-        views::draw(self, ui, &mut pend);
-        dialogs::draw(self, &ctx, &mut pend);
-        self.apply(pend);
 
         if self.retry_at.is_some_and(|t| std::time::Instant::now() >= t) { self.retry_at = None; self.restart = true; }
         if self.restart { self.restart_engine(); }
-        else if self.save && !ctx.input(|i| i.pointer.any_down()) { self.save_config(); }
+        else if self.save && !busy { self.save_config(); }
         if self.router_dirty && self.engine.is_some() { self.update_router(); }
         self.sync_names();
 
@@ -925,13 +973,24 @@ impl eframe::App for App {
             self.save_config();
             self.router.release_all();
             if let Some(h) = self.engine.take() { h.stop(); }
+            tray::remove();
             drop(self.instance.take());
-            if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).spawn(); }
+            if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).args(self.hidden.then_some("--tray")).spawn(); }
             std::process::exit(0);
         }
     }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let mut pend = Pending { loading_or_rebuilding: !self.loading.is_empty() || self.rebuild.is_some() || self.restart, ..Default::default() };
+        views::draw(self, ui, &mut pend);
+        dialogs::draw(self, &ctx, &mut pend);
+        self.apply(pend);
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // the pointer was over the close button when the window went away
+        if std::mem::take(&mut self.pointer_gone) { raw.events.push(egui::Event::PointerGone); }
         if self.steps.is_empty() { return; }
         ctx.request_repaint();
         if self.steps.front().is_some_and(|c| self.born.elapsed().as_millis() >= c.0) {
@@ -945,6 +1004,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        tray::remove();
         // apps routed into a category would go silent without us: put them back on the default output
         self.router.release_all();
         self.save_config();
@@ -979,6 +1039,7 @@ fn spawn_updater(state: Arc<Mutex<(String, Option<String>)>>, rx: mpsc::Receiver
 
 fn main() -> eframe::Result {
     if plugin_window::run_if_helper() { return Ok(()); }
+    if std::env::args().any(|a| a == "--quit") { tray::quit_running(); return Ok(()); }
     // two running copies would fight over devices, app routing and the saved setup
     let test = std::env::var_os("MICLINK_CONFIG").is_some();
     let instance = if test { None } else { match system::claim_single_instance() { Some(i) => Some(i), None => return Ok(()) } };

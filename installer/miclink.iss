@@ -59,6 +59,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\miclink-app.exe"; Description: "Launch MicLink"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
+; it may be running in the tray
+Filename: "{app}\miclink-app.exe"; Parameters: "--quit"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "QuitMicLink"
 Filename: "{app}\VirtualCables\VirtualCables.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "VCUninstallService"
 
 [Code]

@@ -355,7 +355,7 @@ pub fn grow<R>(ui: &mut egui::Ui, full: Vec2, k: Vec2, offset: Vec2, lifted: boo
     let (r, _) = ui.allocate_exact_size(full * k, Sense::hover());
     let at = Rect::from_min_size(r.min + offset, full);
     let mut builder = egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Min));
-    if lifted { builder = builder.layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("lifted"))); }
+    if lifted { builder = builder.layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("lifted"))); }
     let mut child = ui.new_child(builder);
     if k.x < 1.0 || k.y < 1.0 { child.set_clip_rect(r.translate(offset).intersect(ui.clip_rect())); child.multiply_opacity(k.x.min(k.y)); }
     let out = add(&mut child);
@@ -384,7 +384,7 @@ pub fn reveal(ui: &mut egui::Ui, id: egui::Id, add: impl FnOnce(&mut egui::Ui)) 
 
 /// Call first inside a drop-down list: its rows unroll from the top.
 pub fn unfold(ui: &mut egui::Ui) {
-    let t = appear(ui.ctx(), ui.id().with("unfold"), 0.22);
+    let t = appear(ui.ctx(), ui.scope_id().with("unfold"), 0.22);
     if t >= 1.0 { return; }
     let mut clip = ui.clip_rect();
     clip.max.y = clip.max.y.min(ui.cursor().top() + 260.0 * t);

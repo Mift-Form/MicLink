@@ -52,10 +52,10 @@ fn keep_above_scrim<R>(ctx: &egui::Context, window: Option<egui::InnerResponse<R
 
 fn popup_area(ctx: &egui::Context, id: &str, pos: Pos2, width: f32, above: bool, add: impl FnOnce(&mut egui::Ui)) -> Rect {
     let c = pal_of(ctx);
-    let t = appear(ctx, egui::Id::new(("popup_in", id)), 0.26);
-    let key = egui::Id::new(("popup_rect", id));
+    let t = appear(ctx, egui::Id::unique(("popup_in", id)), 0.26);
+    let key = egui::Id::unique(("popup_rect", id));
     let last: Option<Rect> = ctx.data(|d| d.get_temp(key));
-    let mut area = egui::Area::new(egui::Id::new(id)).order(egui::Order::Foreground).constrain(true);
+    let mut area = egui::Area::new(egui::Id::unique(id)).order(egui::Order::Foreground).constrain(true);
     area = if above { area.pivot(Align2::LEFT_BOTTOM).fixed_pos(pos) } else { area.fixed_pos(pos) };
     let rect = area.show(ctx, |ui| {
         // unrolls away from the button that opened it
@@ -89,12 +89,12 @@ pub fn draw(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
 
 /// Problems appear at the bottom, above everything else (a dialog may be open), until dismissed.
 fn draw_error(app: &mut App, ctx: &egui::Context) {
-    let id = egui::Id::new("error_toast");
+    let id = egui::Id::unique("error_toast");
     let Some(e) = app.error.clone() else { return };
     let c = pal_of(ctx);
     let t = appear(ctx, id, 0.2);
     let w = (ctx.content_rect().width() - 80.0).min(560.0);
-    egui::Area::new(egui::Id::new("error_toast_area")).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, [0.0, -20.0 + (1.0 - t) * 12.0]).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("error_toast_area")).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, [0.0, -20.0 + (1.0 - t) * 12.0]).show(ctx, |ui| {
         ui.set_opacity(t);
         egui::Frame::new().fill(c.elevated).stroke(Stroke::new(1.0, c.danger)).corner_radius(12.0).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
             ui.set_width(w);
@@ -212,7 +212,7 @@ fn draw_popups(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
 fn draw_settings(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     if !app.settings_open { return; }
     let c = pal_of(ctx);
-    let t = appear(ctx, egui::Id::new("settings_in"), 0.18);
+    let t = appear(ctx, egui::Id::unique("settings_in"), 0.18);
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.popup.is_none() && app.edit_open.is_none();
     egui::Window::new("settings").title_bar(false).resizable(false).collapsible(false)
         .anchor(Align2::CENTER_CENTER, [0.0, (1.0 - t) * 12.0]).fixed_size([420.0, 0.0]).frame(dialog_frame(&c, t)).show(ctx, |ui| {
@@ -362,7 +362,7 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
         let key = (id.to_string(), i);
         let open = expanded.contains(&key);
         let mut ch = false;
-        reveal(ui, egui::Id::new(("fxcard", id, i, k)), |ui| {
+        reveal(ui, egui::Id::unique(("fxcard", id, i, k)), |ui| {
             card_frame(&c).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // header: dot, name, then switch / chevron / trash on the right (same slots on every card)
@@ -383,7 +383,7 @@ fn fx_tab(ui: &mut egui::Ui, fx: &mut Vec<FxCfg>, fx_on: &mut Vec<bool>, engine:
                 if plugin.is_some() && glyph_button(&mut child, Glyph::Window, None, "Open the plugin's window").clicked() { pend.plugin_window = Some((t, i)); }
                 if fx[i].as_plugin().is_some() && plugin.is_none() && !loading { ui.painter().text(hr.right_center() - Vec2::new(160.0, 0.0), Align2::RIGHT_CENTER, "Not loaded", egui::FontId::proportional(12.0), c.danger); }
                 glyph_at(&child, hr.right_center() - Vec2::new(142.0, 0.0), if open { Glyph::ChevronUp } else { Glyph::Chevron }, c.muted);
-                let mut body = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::new(("fxbody", id, i)), false);
+                let mut body = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), egui::Id::unique(("fxbody", id, i)), false);
                 body.set_open(open);
                 body.show_body_unindented(ui, |ui| {
                     ui.add_space(6.0);
@@ -459,12 +459,12 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
     let c = pal_of(ctx);
     let dark = ctx.theme() == egui::Theme::Dark;
     let key = match t { Target::Channel(i) => ("ch", i), Target::Mix(i) | Target::Cell(_, i) => ("mx", i) };
-    let anim_id = egui::Id::new(("editor_in", key));
+    let anim_id = egui::Id::unique(("editor_in", key));
     let t_in = appear(ctx, anim_id, 0.2);
 
     // dimmed backdrop: the matrix behind no longer competes with the dialog; clicking it closes
     let screen = ctx.content_rect();
-    let scrim = egui::Area::new(egui::Id::new("scrim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+    let scrim = egui::Area::new(egui::Id::unique("scrim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(((if dark { 150.0 } else { 90.0 }) * t_in) as u8));
         resp
@@ -537,7 +537,7 @@ fn draw_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending) {
                             let mut rm = None;
                             for (ai, a) in ch.apps.iter().enumerate() {
                                 let alive = running.contains(&a.exe);
-                                reveal(ui, egui::Id::new(("approw", i, &a.exe)), |ui| {
+                                reveal(ui, egui::Id::unique(("approw", i, &a.exe)), |ui| {
                                     card_frame(&c).show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
@@ -598,10 +598,10 @@ fn draw_cell_editor(app: &mut App, ctx: &egui::Context, pend: &mut Pending, ci: 
     let (chan_name, mix_name) = (chan.name.clone(), mix.name.clone());
     let c = pal_of(ctx);
     let dark = ctx.theme() == egui::Theme::Dark;
-    let anim_id = egui::Id::new(("cell_editor_in", ci, mi));
+    let anim_id = egui::Id::unique(("cell_editor_in", ci, mi));
     let t_in = appear(ctx, anim_id, 0.2);
     let screen = ctx.content_rect();
-    let scrim = egui::Area::new(egui::Id::new("scrim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+    let scrim = egui::Area::new(egui::Id::unique("scrim")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(((if dark { 150.0 } else { 90.0 }) * t_in) as u8));
         resp
@@ -650,7 +650,7 @@ fn split_group(name: &str) -> (&str, &str) {
 fn plugin_params(ui: &mut egui::Ui, h: &miclink_core::plugin::Handle, key: &crate::FxKey, col: Color32, pend: &mut Pending) {
     let params = h.params();
     if params.is_empty() { caption(ui, "This plugin has no adjustable parameters here. Use its window."); return; }
-    let qid = egui::Id::new(("plugin_filter", &key.1, key.2));
+    let qid = egui::Id::unique(("plugin_filter", &key.1, key.2));
     let mut q: String = ui.data(|d| d.get_temp(qid)).unwrap_or_default();
     if params.len() > 12 {
         if ui.add(egui::TextEdit::singleline(&mut q).hint_text(format!("Search {} parameters", params.len())).desired_width(f32::INFINITY)).changed() { ui.data_mut(|d| d.insert_temp(qid, q.clone())); }
