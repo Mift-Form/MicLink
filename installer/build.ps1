@@ -20,6 +20,12 @@ foreach ($p in $pkgs) {
 $vcDir = Join-Path $vendor "vc_extract"
 if (-not (Test-Path $vcDir)) { Expand-Archive (Join-Path $vendor $pkgs[1].file) $vcDir }
 
+# the folder of whoever builds this (and with it their user name) stays out of the programs: Rust code, then C code
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+if ($cargoHome -notmatch ' ') {
+  if (-not $env:RUSTFLAGS) { $env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo" }
+  if (-not $env:CL) { $env:CL = "/d1trimfile:$cargoHome\" }
+}
 Push-Location $root; cargo build --release -p miclink-app -p miclink-cli; if ($LASTEXITCODE) { throw "cargo failed" }; Pop-Location
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe","${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe","$env:ProgramFiles\Inno Setup 6\ISCC.exe") | ? { Test-Path $_ } | select -First 1
